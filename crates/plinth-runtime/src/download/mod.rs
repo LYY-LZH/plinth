@@ -819,9 +819,12 @@ impl Job {
                 }
                 // A pinned asset may sit behind a server that ignores `Range` (GitHub source
                 // archives). It then has to arrive as one request, so make it one chunk.
+                // This probe carries no token, but it goes through the same proxy as the download itself: a settings
+                // proxy must not be bypassed by a side request (issue #281 follow-up: the package may not be reachable
+                // one way while its probe, or the error of a failed probe, takes another).
                 if let Target::Asset { urls, .. } = &target {
                     if let Some(first) = urls.first() {
-                        let probe = remote::HttpConfig { connect_timeout: Duration::from_secs(10), ..remote::HttpConfig::default() };
+                        let probe = remote::HttpConfig { proxy: inner.cfg.http.proxy.clone(), connect_timeout: Duration::from_secs(10), ..remote::HttpConfig::default() };
                         if let Ok(h) = remote::head_url(&probe, first).await {
                             if h.status / 100 == 2 && !h.ranges {
                                 chunk = size;

@@ -13,12 +13,30 @@ import { t, th, ta, raw, msgText } from './i18n.js';
 /** The inputs an offer belongs to. A confirmation is only used for the offer that was made for exactly these. */
 const keyOf = (o) => `${o.root}|${(o.release || '').trim()}|${(o.package || '').trim()}`;
 
+/** The task ids of runs that are no longer the one this dialog shows. A late event of one of them is never taken for
+ *  the current run's, and such an id is never cancelled again. */
+const retired = new Set();
+
+/** The run of `o` is no longer the one shown: remember its id (so nothing of it can reach the next run) and forget it. */
+function retire(o) {
+  if (o?.task_id) retired.add(o.task_id);
+  if (o) o.task_id = null;
+}
+
+/** Stops the run this dialog is showing, and only that run. While the id of the run that was just started has not come
+ *  back from the backend yet, the stop is remembered and sent as soon as it does: a stale id is never cancelled. */
+async function stopCurrent(o) {
+  if (!o || o.state !== 'running' || o.importing) return;
+  if (!o.task_id) { o.stopWanted = true; return; }
+  await api.engineOfficialCancel(o.task_id).catch(() => {});
+}
+
 /** The run's events are listened for when the dialog is first opened: nothing here runs before a person asks for it. */
 let wired = false;
 
 export function openOfficial(root) {
   if (!wired) { wired = true; listen('official://state', onState); }
-  S.official = { root, engine: 'basalt', release: '', package: '', state: 'form', busy: false, offer: null, offerKey: '', error: null, result: null, task_id: null, stage: 'lookup', pct: null, importing: false, formError: '' };
+  S.official = { root, engine: 'basalt', release: '', package: '', state: 'form', busy: false, offer: null, offerKey: '', error: null, result: null, task_id: null, stopWanted: false, stage: 'lookup', pct: null, importing: false, formError: '' };
   draw();
   $('#official-release')?.focus();
 }
@@ -31,7 +49,7 @@ function html(o) {
       : `<div class="bar indet" role="progressbar" aria-label="${ta('official.progress')}"><i></i></div>`;
     return `<div class="in">${head(t('official.running_title'))}
       <div class="notice" id="official-run" data-stage="${esc(o.stage)}" role="status" aria-live="polite">${ico('loader').replace('class="icon', 'class="icon spin')}<div class="grow"><p class="t-item">${esc(t(`official.stage.${o.stage}`))}</p>${bar}${o.importing ? `<p class="t-meta">${t('official.import_started')}</p>` : ''}</div></div>
-      <div class="foot"><button class="btn btn-ghost" data-action="official-stop" ${o.importing ? 'aria-disabled="true"' : ''}>${ico('stop', true)}${t('official.stop')}</button></div>
+      <div class="foot"><button class="btn btn-ghost" id="official-stop" data-action="official-stop" ${o.importing ? 'aria-disabled="true"' : ''}>${ico('stop', true)}${t('official.stop')}</button></div>
     </div>`;
   }
   if (o.state === 'offer' && o.offer) {
@@ -100,7 +118,8 @@ function html(o) {
 }
 
 /** Draws the dialog. A run in flight marks the dialog busy, so Escape and the backdrop do not dismiss it: stopping is
- *  the explicit button, and a dialog that closed by itself would hide what the run did. */
+ *  the explicit button, and a dialog that closed by itself would hide what the run did. While it runs, a progress
+ *  redraw must not drop the keyboard out of the dialog: a focus that would fall out of it goes to the Stop button. */
 export function draw() {
   const dlg = $('#dlg-official');
   const o = S.official;
@@ -110,14 +129,16 @@ export function draw() {
   dlg.dataset.busy = o.state === 'running' ? 'true' : 'false';
   applyVars(dlg);
   openDlg(dlg);
-  if (focusId && o.state !== 'running') $(`#${focusId}`)?.focus();
+  if (o.state === 'running') {
+    if (dlg.contains?.(document.activeElement) !== true) $('#official-stop')?.focus();
+  } else if (focusId) $(`#${focusId}`)?.focus();
 }
 
 /** The dialog was closed (its own buttons, or the page moved on): a run that is still going is stopped, never left to
  *  import behind a dialog nobody watches. */
 function closed() {
   const o = S.official;
-  if (o?.state === 'running' && o.task_id && !o.importing) api.engineOfficialCancel(o.task_id).catch(() => {});
+  if (o?.state === 'running' && !o.importing) stopCurrent(o);
   S.official = null;
 }
 document.addEventListener('close', (e) => { if (e.target?.id === 'dlg-official') closed(); });
@@ -126,8 +147,11 @@ document.addEventListener('close', (e) => { if (e.target?.id === 'dlg-official')
 export function onState(p) {
   const o = S.official;
   if (!o || o.state !== 'running') return;
-  if (o.task_id && p.task_id && p.task_id !== o.task_id) return;
-  o.task_id = o.task_id || p.task_id;
+  const id = p.task_id;
+  // a late event of a run this dialog no longer shows is not this run's: it never moves the dialog
+  if (id && retired.has(id)) return;
+  if (o.task_id && id && id !== o.task_id) return;
+  if (id && !o.task_id) o.task_id = id;
   if (p.state === 'running') {
     if (p.stage) o.stage = p.stage;
     if (p.stage === 'import') o.importing = true;
@@ -191,6 +215,12 @@ export const actions = {
   'official-change'() {
     const o = S.official;
     if (!o || o.state === 'running') return;
+    // the next run is a new run: the id of this one is retired, so its late events cannot reach the next one
+    retire(o);
+    o.stopWanted = false;
+    o.stage = 'lookup';
+    o.pct = null;
+    o.importing = false;
     o.state = 'form';
     o.offer = null;
     o.offerKey = '';
@@ -210,6 +240,9 @@ export const actions = {
       draw();
       return;
     }
+    // a new run: nothing of an earlier one belongs to it
+    retire(o);
+    o.stopWanted = false;
     o.state = 'running';
     o.stage = 'lookup';
     o.pct = null;
@@ -219,7 +252,15 @@ export const actions = {
     draw();
     try {
       const r = await api.engineOfficialVerify('basalt', o.root, o.release, o.package, o.offer.confirm);
-      if (S.official === o) o.task_id = o.task_id || r.task_id;
+      if (S.official !== o) {
+        // the dialog moved on while the id was on its way: that run is nobody's now, and must not import unseen
+        retired.add(r.task_id);
+        await api.engineOfficialCancel(r.task_id).catch(() => {});
+        return;
+      }
+      if (o.task_id && o.task_id !== r.task_id) retired.add(o.task_id);
+      o.task_id = r.task_id;
+      if (o.stopWanted && o.state === 'running' && !o.importing) await api.engineOfficialCancel(o.task_id).catch(() => {});
     } catch (e) {
       if (S.official !== o) return;
       o.state = 'failed';
@@ -227,11 +268,7 @@ export const actions = {
       draw();
     }
   },
-  async 'official-stop'() {
-    const o = S.official;
-    if (!o || o.state !== 'running' || !o.task_id || o.importing) return;
-    await api.engineOfficialCancel(o.task_id).catch(() => {});
-  },
+  async 'official-stop'() { await stopCurrent(S.official); },
   async 'official-pick'() {
     const o = S.official;
     if (!o || o.state !== 'form' || o.busy) return;
@@ -247,5 +284,9 @@ export const actions = {
     draw();
     $('#official-package')?.focus();
   },
-  'official-close'() { closeDlg($('#dlg-official')); },
+  'official-close'() {
+    // a run in flight keeps its dialog: Escape, the backdrop and this action cannot hide what the run is doing
+    if (S.official?.state === 'running') return;
+    closeDlg($('#dlg-official'));
+  },
 };

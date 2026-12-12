@@ -371,6 +371,8 @@ pub struct Updater {
     pub(crate) budget: Option<Option<plinth_runtime::budget::Budget>>,
     /// The downloader is the one `new` made (so `with_budget` can hand it the budget); `with_downloader` clears this.
     default_dl: bool,
+    /// The proxy `new` was given, so `with_budget` rebuilds the downloader with the same one.
+    default_proxy: Option<String>,
     /// Converter pins added by a test for a stand-in Basalt release (see [`with_basalt_converter_pin`](Self::with_basalt_converter_pin)).
     basalt_converter_pins: Vec<(String, assets::Asset)>,
     // Reuse a checked tag within the preflight and installation of a single update.
@@ -378,12 +380,14 @@ pub struct Updater {
 }
 
 impl Updater {
-    /// `mirrors` come from `Settings::github_mirrors` (tried in order, the official address last).
+    /// `mirrors` come from `Settings::github_mirrors` (tried in order, the official address last). `proxy` is the
+    /// settings proxy: the release metadata **and** the engine packages both go through it, so a preview that a proxy
+    /// answered and the download that follows it cannot take different routes.
     pub fn new(lib: Library, mirrors: &[String], proxy: Option<&str>) -> Result<Self> {
         let gh = GithubClient::new(&lib, mirrors, proxy)?;
         // One bounded attempt per source (a dead mirror is left for the next one), the same budget every engine
-        // install uses: see `crate::download::engine_asset_config`.
-        let dl = Arc::new(RuntimeDownloader::for_engine_assets(lib.root())?);
+        // install uses: see `crate::download::engine_asset_config` - with the same proxy the metadata uses.
+        let dl = Arc::new(RuntimeDownloader::with_config(lib.root(), crate::download::engine_asset_config_with_proxy(proxy))?);
         Ok(Self {
             lib,
             gh,
@@ -391,6 +395,7 @@ impl Updater {
             compat_tag: None,
             budget: None,
             default_dl: true,
+            default_proxy: proxy.map(str::to_string),
             basalt_converter_pins: Vec::new(),
             converter_cache: Default::default(),
             manifest: crate::engine_manifest::Cache::default(),
@@ -411,7 +416,8 @@ impl Updater {
     /// See the crate docs, "Disk budget", for what the budget does and does not promise.
     pub fn with_budget(mut self, budget: Option<plinth_runtime::budget::Budget>) -> Self {
         if self.default_dl {
-            if let Ok(dl) = RuntimeDownloader::for_engine_assets(self.lib.root()) {
+            // the same proxy the updater was made with: rebuilding the downloader must not drop it
+            if let Ok(dl) = RuntimeDownloader::with_config(self.lib.root(), crate::download::engine_asset_config_with_proxy(self.default_proxy.as_deref())) {
                 self.dl = Arc::new(dl.with_budget(budget.clone()));
             }
         }
@@ -1117,6 +1123,62 @@ pub fn plain_error(e: &Error) -> String {
 mod tests {
     use super::*;
     use github::{GhAsset, GhRelease};
+
+    /// The engine package the updater fetches goes through the same proxy the updater was given for the release
+    /// metadata. The address below is one nothing on this machine serves, so the bytes can only arrive through the
+    /// loopback proxy - and a downloader that ignored the setting would fail here instead of reaching the file.
+    #[test]
+    fn an_engine_package_goes_through_the_proxy_the_updater_was_given() {
+        use crate::adapter::NoProgress;
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let good = vec![5u8; 12_000];
+        let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&good));
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = format!("http://{}", l.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen2 = seen.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { return };
+                let (body, seen) = (good.clone(), seen2.clone());
+                std::thread::spawn(move || {
+                    let mut r = BufReader::new(s.try_clone().unwrap());
+                    let (mut first, mut head) = (String::new(), false);
+                    loop {
+                        let mut line = String::new();
+                        if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if first.is_empty() {
+                            head = line.starts_with("HEAD");
+                            first = line.trim().to_string();
+                        }
+                    }
+                    seen.lock().unwrap().push(first);
+                    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    if !head {
+                        let _ = s.write_all(&body);
+                    }
+                });
+            }
+        });
+
+        let t = tempfile::tempdir().unwrap();
+        let u = Updater::new(Library::new(t.path()), &[], Some(&proxy)).unwrap();
+        // an asset URL has to be https unless it is loopback, and nothing listens on this port: the bytes can only
+        // arrive through the proxy
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}/a.bin", dead.local_addr().unwrap());
+        drop(dead);
+        let f = other::TargetFile { name: "a.bin".into(), url: origin.clone(), size: 12_000, sha256: Some(digest), trust: ChecksumTrust::Pinned };
+        let dest = t.path().join("downloads").join("a.bin");
+        u.fetch_release_file(&f, &dest, &NoProgress).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), vec![5u8; 12_000]);
+        let seen = seen.lock().unwrap();
+        assert!(!seen.is_empty() && seen.iter().all(|l| l.contains(&origin)), "every request went through the proxy: {seen:?}");
+    }
 
     fn target(name: &str, size: u64, sha: Option<&str>, trust: ChecksumTrust) -> TargetAsset {
         TargetAsset { name: name.into(), url: String::new(), size, sha256: sha.map(str::to_string), trust, conflict: None }

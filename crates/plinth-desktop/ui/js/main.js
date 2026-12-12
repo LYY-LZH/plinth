@@ -285,14 +285,23 @@ document.addEventListener('close', (e) => { if (e.target?.id === 'dlg-update') $
 // by Escape or by the native cancel: stopping that run is its own explicit button, and a dialog that closed itself
 // would hide what the run did. Every other dialog closes as before.
 const dismissible = (d) => d instanceof HTMLDialogElement && d.id !== 'onb' && d.dataset?.busy !== 'true';
+const busyDialog = (d) => d instanceof HTMLDialogElement && d.dataset?.busy === 'true';
 document.addEventListener('click', (e) => { if (dismissible(e.target)) closeDlg(e.target); });
-document.addEventListener('cancel', (e) => { if (dismissible(e.target)) { e.preventDefault(); closeDlg(e.target); } }, true);
+// The native `cancel` (Escape on a modal dialog) is cancelled for a busy dialog too: without `preventDefault` the
+// browser's own default closes the dialog, whatever this page says about it.
+document.addEventListener('cancel', (e) => {
+  if (dismissible(e.target)) { e.preventDefault(); closeDlg(e.target); }
+  else if (busyDialog(e.target)) e.preventDefault();
+}, true);
 // Escape always closes what is open (issue #78): the native `cancel` above is the first line, but a synthetic or
 // swallowed one must not leave a modal dialog — and its dim backdrop — up with nothing to close it. The onboarding
-// dialog is excluded here too: its own step handling owns Escape (it saves where you stopped).
+// dialog is excluded here too: its own step handling owns Escape (it saves where you stopped). A busy dialog on top
+// closes nothing: neither itself nor anything under it.
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
-  const d = [...document.querySelectorAll('dialog[open]')].find((x) => dismissible(x));
+  const open = [...document.querySelectorAll('dialog[open]')];
+  if (busyDialog(open[open.length - 1])) { e.preventDefault(); return; }
+  const d = open.find((x) => dismissible(x));
   if (d) { e.preventDefault(); closeDlg(d); }
 }, true);
 

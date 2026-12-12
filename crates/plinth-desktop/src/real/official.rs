@@ -120,56 +120,102 @@ fn trust_word(t: ChecksumTrust) -> &'static str {
     }
 }
 
+/// The parts of an answer the window is shown, as plain values. [`offer_json`] builds the window's shape from exactly
+/// these, and the tests build their fixtures through the same function, so the shape the check reads can never drift
+/// from the shape the window was given (that drift is what made an honest confirmation unsatisfiable once).
+struct Parts {
+    folder: String,
+    exe: String,
+    release: String,
+    source: &'static str,
+    metadata_via: String,
+    package_name: String,
+    package_size: u64,
+    package_path: String,
+    package_sha256: String,
+    package_given: bool,
+    package_ready: bool,
+    download_bytes: u64,
+    sentence: Value,
+}
+
 /// The offer as the window shows it. `given` says whether the package is one the person pointed at (the adapter knows
 /// the path; the window knows who chose it).
 fn offer_json(offer: &OfficialOffer, given: bool) -> Value {
-    let folder = offer.folder().display().to_string();
-    let package = offer.package_path().display().to_string();
-    let sha256 = offer.package_sha256().to_string();
-    let download_bytes = offer.download_bytes();
-    json!({
-        "engine": EngineId::Basalt.as_str(),
-        "folder": folder,
-        "exe": offer.exe().display().to_string(),
-        "release": offer.release(),
-        "source": trust_word(offer.trust()),
-        "metadata_via": offer.metadata_via(),
-        "package": {
-            "name": offer.package_name(),
-            "size": offer.package_size(),
-            "sha256": sha256,
-            "path": package,
-            "given": given,
-            "ready": offer.package_ready(),
-        },
-        "download_bytes": download_bytes,
-        // the same coded sentence the command line prints, for the log and the diagnostics
-        "sentence": offer.coded().to_json(),
-        "confirm": { "folder": folder, "release": offer.release(), "package": package, "sha256": sha256, "download_bytes": download_bytes },
+    offer_json_of(&Parts {
+        folder: offer.folder().display().to_string(),
+        exe: offer.exe().display().to_string(),
+        release: offer.release().to_string(),
+        source: trust_word(offer.trust()),
+        metadata_via: offer.metadata_via().to_string(),
+        package_name: offer.package_name().to_string(),
+        package_size: offer.package_size(),
+        package_path: offer.package_path().display().to_string(),
+        package_sha256: offer.package_sha256().to_string(),
+        package_given: given,
+        package_ready: offer.package_ready(),
+        download_bytes: offer.download_bytes(),
+        sentence: offer.coded().to_json(),
     })
 }
 
-/// The confirmation has to belong to what the run would do now. Anything else - no confirmation at all, or a folder,
-/// release, package, checksum or traffic that is not the one that was shown - refuses the run before anything is fetched.
+/// The window's shape of an answer. The package path and the checksum live **under `package`**; the confirmation block
+/// beside them is the flat form of the same values, and is what the window hands back.
+fn offer_json_of(p: &Parts) -> Value {
+    json!({
+        "engine": EngineId::Basalt.as_str(),
+        "folder": p.folder,
+        "exe": p.exe,
+        "release": p.release,
+        "source": p.source,
+        "metadata_via": p.metadata_via,
+        "package": {
+            "name": p.package_name,
+            "size": p.package_size,
+            "sha256": p.package_sha256,
+            "path": p.package_path,
+            "given": p.package_given,
+            "ready": p.package_ready,
+        },
+        "download_bytes": p.download_bytes,
+        // the same coded sentence the command line prints, for the log and the diagnostics
+        "sentence": p.sentence,
+        "confirm": { "folder": p.folder, "release": p.release, "package": p.package_path, "sha256": p.package_sha256, "download_bytes": p.download_bytes },
+    })
+}
+
+/// The confirmation has to belong to what the run would do now: every field of it is compared with the answer the
+/// window was shown, read from where [`offer_json_of`] writes it (`package.path` and `package.sha256` are under
+/// `package`, the traffic is beside it). A field the answer does not carry, or that is not the kind of value it has to
+/// be, is never equal to anything, and an empty confirmation is never equal to anything either: nothing is relaxed by
+/// a missing key, and nothing is fetched when anything differs.
 fn check_confirmed(confirmed: Option<&Confirmed>, offer: &Value) -> Result<(), UiErr> {
     let Some(c) = confirmed else {
         return Err(changed("nothing was confirmed"));
     };
-    let now = |k: &str| offer[k].as_str().unwrap_or_default().to_string();
+    // `None` when the answer does not carry the field as text: such a field cannot be what was confirmed.
+    let text = |v: &Value| v.as_str().map(str::to_string);
+    let same_text = |confirmed: &str, now: Option<String>| !confirmed.is_empty() && now.as_deref() == Some(confirmed);
+    let folder = text(&offer["folder"]);
+    let release = text(&offer["release"]);
+    let package = text(&offer["package"]["path"]);
+    let sha256 = text(&offer["package"]["sha256"]);
+    let download_bytes = offer["download_bytes"].as_u64();
     let mut what: Vec<&str> = Vec::new();
-    if !same_dir(Path::new(&c.folder), Path::new(&now("folder"))) {
+    // the folder may be spelled differently (a short 8.3 path, a junction) and still be the same folder on disk
+    if c.folder.is_empty() || folder.as_deref().is_none_or(|f| !same_dir(Path::new(&c.folder), Path::new(f))) {
         what.push("the folder");
     }
-    if c.release != now("release") {
+    if !same_text(&c.release, release) {
         what.push("the release");
     }
-    if c.package != now("package") {
+    if !same_text(&c.package, package) {
         what.push("the package");
     }
-    if c.sha256 != now("sha256") {
+    if !same_text(&c.sha256, sha256) {
         what.push("the checksum");
     }
-    if c.download_bytes != offer["download_bytes"].as_u64().unwrap_or(u64::MAX) {
+    if download_bytes != Some(c.download_bytes) {
         what.push("the traffic");
     }
     if what.is_empty() {
@@ -381,24 +427,41 @@ pub async fn pick_official_package(app: AppHandle) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn shown() -> Value {
-        json!({
-            "folder": r"D:\Plinth\basalt-v0.7.4-windows-x64",
-            "release": "v0.7.4",
-            "package": r"D:\Plinth\downloads\basalt-v0.7.4-windows-x64.zip",
-            "sha256": "ab".repeat(32),
-            "download_bytes": 0,
-        })
+    /// The answer the window is shown, built by the same function the run uses - so the fixture cannot drift from it.
+    fn parts() -> Parts {
+        Parts {
+            folder: r"D:\Plinth\basalt-v0.7.4-windows-x64".into(),
+            exe: r"D:\Plinth\basalt-v0.7.4-windows-x64\bin\basalt.exe".into(),
+            release: "v0.7.4".into(),
+            source: "github_official",
+            metadata_via: "https://api.github.com".into(),
+            package_name: "basalt-v0.7.4-windows-x64.zip".into(),
+            package_size: 987_654_321,
+            package_path: r"D:\Plinth\downloads\basalt-v0.7.4-windows-x64.zip".into(),
+            package_sha256: "ab".repeat(32),
+            package_given: false,
+            package_ready: false,
+            download_bytes: 987_654_321,
+            sentence: json!({ "code": "basalt_official_offer", "params": {} }),
+        }
     }
 
+    fn shown() -> Value {
+        offer_json_of(&parts())
+    }
+
+    /// What the window hands back: the offer's own confirmation block, as the page sends it.
     fn confirmed_of(offer: &Value) -> Confirmed {
-        Confirmed {
-            folder: offer["folder"].as_str().unwrap().to_string(),
-            release: offer["release"].as_str().unwrap().to_string(),
-            package: offer["package"].as_str().unwrap().to_string(),
-            sha256: offer["sha256"].as_str().unwrap().to_string(),
-            download_bytes: offer["download_bytes"].as_u64().unwrap(),
+        serde_json::from_value(offer["confirm"].clone()).expect("the offer carries the confirmation block it asks for")
+    }
+
+    /// Sets the field of an answer at `path` (`["package", "path"]`), so a test changes exactly what the run would see.
+    fn set_at(o: &mut Value, path: &[&str], v: Value) {
+        let mut at = o;
+        for k in &path[..path.len() - 1] {
+            at = at.get_mut(*k).expect("the answer has the object the field lives in");
         }
+        at[path[path.len() - 1]] = v;
     }
 
     #[test]
@@ -407,19 +470,40 @@ mod tests {
         assert!(check_confirmed(Some(&confirmed_of(&o)), &o).is_ok());
     }
 
+    /// The package path and the checksum are under `package` in the answer the window gets. A stand-in that carries them
+    /// flat is not that answer, and the confirmation that belongs to it must not be accepted against the real one.
+    #[test]
+    fn the_check_reads_the_answer_the_window_is_shown() {
+        let o = shown();
+        assert_eq!(o["package"]["path"].as_str().unwrap(), parts().package_path, "the answer puts the package path under package");
+        assert_eq!(o["package"]["sha256"].as_str().unwrap(), parts().package_sha256, "and the checksum beside it");
+        let flat = json!({
+            "folder": parts().folder,
+            "release": parts().release,
+            "package": parts().package_path,
+            "sha256": parts().package_sha256,
+            "download_bytes": parts().download_bytes,
+        });
+        let c = confirmed_of(&o);
+        let e = check_confirmed(Some(&c), &flat).unwrap_err();
+        assert_eq!(e.coded.code, Code::BasaltOfficialConfirmChanged);
+        assert!(e.coded.params["detail"].as_str().unwrap().contains("the package"), "{}", e.coded.params["detail"]);
+        assert!(e.coded.params["detail"].as_str().unwrap().contains("the checksum"), "{}", e.coded.params["detail"]);
+    }
+
     #[test]
     fn nothing_confirmed_or_anything_that_changed_is_refused() {
         let o = shown();
         let e = check_confirmed(None, &o).unwrap_err();
         assert_eq!(e.coded.code, Code::BasaltOfficialConfirmChanged);
         assert!(e.coded.params["detail"].as_str().unwrap().contains("nothing was confirmed"));
-        for (field, change) in [
-            ("the release", json!("v0.7.3")),
-            ("the package", json!(r"E:\elsewhere\basalt-v0.7.4-windows-x64.zip")),
-            ("the checksum", json!("cd".repeat(32))),
+        for (field, path, change) in [
+            ("the release", vec!["release"], json!("v0.7.3")),
+            ("the package", vec!["package", "path"], json!(r"E:\elsewhere\basalt-v0.7.4-windows-x64.zip")),
+            ("the checksum", vec!["package", "sha256"], json!("cd".repeat(32))),
         ] {
             let mut now = o.clone();
-            now[field_to_key(field)] = change;
+            set_at(&mut now, &path, change);
             let e = check_confirmed(Some(&confirmed_of(&o)), &now).unwrap_err();
             assert_eq!(e.coded.code, Code::BasaltOfficialConfirmChanged);
             assert!(e.coded.params["detail"].as_str().unwrap().contains(field), "{field}: {}", e.coded.params["detail"]);
@@ -434,18 +518,35 @@ mod tests {
         now["folder"] = json!(r"D:\Plinth\another-copy");
         let e = check_confirmed(Some(&confirmed_of(&o)), &now).unwrap_err();
         assert!(e.coded.params["detail"].as_str().unwrap().contains("the folder"));
-        // and a confirmed number that is not a number at all is not equal to anything
+        // and a confirmed number that is not the number the run would cause is not equal to anything
         let mut c = confirmed_of(&o);
         c.download_bytes = 5;
         assert!(check_confirmed(Some(&c), &o).is_err());
     }
 
-    fn field_to_key(field: &str) -> &'static str {
-        match field {
-            "the release" => "release",
-            "the package" => "package",
-            "the checksum" => "sha256",
-            _ => "folder",
+    /// Nothing is relaxed by a field the answer does not carry, or by an empty confirmation: such a field is never
+    /// equal to what was confirmed, so the run is refused before anything is fetched.
+    #[test]
+    fn a_missing_or_empty_field_is_never_what_was_confirmed() {
+        let o = shown();
+        let c = confirmed_of(&o);
+        for (field, path) in [("the folder", vec!["folder"]), ("the release", vec!["release"]), ("the package", vec!["package", "path"]), ("the checksum", vec!["package", "sha256"]), ("the traffic", vec!["download_bytes"])] {
+            let mut now = o.clone();
+            set_at(&mut now, &path, Value::Null);
+            let e = check_confirmed(Some(&c), &now).unwrap_err();
+            assert_eq!(e.coded.code, Code::BasaltOfficialConfirmChanged);
+            assert!(e.coded.params["detail"].as_str().unwrap().contains(field), "{field}: {}", e.coded.params["detail"]);
+        }
+        // an answer that carries no package object at all
+        let mut now = o.clone();
+        now.as_object_mut().unwrap().remove("package");
+        assert!(check_confirmed(Some(&c), &now).is_err());
+        // and an empty confirmation is never the answer
+        let empty = Confirmed { folder: String::new(), release: String::new(), package: String::new(), sha256: String::new(), download_bytes: 0 };
+        let e = check_confirmed(Some(&empty), &o).unwrap_err();
+        assert_eq!(e.coded.code, Code::BasaltOfficialConfirmChanged);
+        for field in ["the folder", "the release", "the package", "the checksum"] {
+            assert!(e.coded.params["detail"].as_str().unwrap().contains(field), "{field}: {}", e.coded.params["detail"]);
         }
     }
 

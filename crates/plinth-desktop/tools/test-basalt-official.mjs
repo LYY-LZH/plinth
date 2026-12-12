@@ -51,13 +51,15 @@ const dlg = {
 };
 const docListeners = {};
 const byId = new Map();
+/** What the page put the keyboard on (the ids the modules asked to focus). */
+const focused = [];
 globalThis.document = {
   documentElement: { lang: 'en', style: { setProperty() {} } }, hidden: false, activeElement: { id: '' },
   addEventListener: (type, fn) => { (docListeners[type] ||= []).push(fn); },
   querySelector: (s) => {
     if (s === '#dlg-official') return dlg;
     if (s.startsWith('[data-view=')) return viewEl;
-    if (s.startsWith('#')) { if (!byId.has(s)) byId.set(s, { ...fakeEl(), id: s.slice(1), value: '' }); return byId.get(s); }
+    if (s.startsWith('#')) { if (!byId.has(s)) byId.set(s, { ...fakeEl(), id: s.slice(1), value: '', focus() { focused.push(s.slice(1)); } }); return byId.get(s); }
     return fakeEl();
   },
   querySelectorAll: () => [], createElement: () => fakeEl(), body: fakeEl(), getElementById: () => null,
@@ -145,6 +147,7 @@ function setup() {
   dlg.innerHTML = '';
   dlg.open = false;
   dlg.dataset = {};
+  focused.length = 0;
 }
 
 /** The dialog as the page shows it, and the commands the bridge was asked for. */
@@ -305,6 +308,80 @@ test('a stop asks the backend to stop the run, and a cancelled run says nothing 
   assert.equal(of('engine_official_verify').length, 1, 'the run was started once, and stopped');
 });
 
+test('a retry is a new run: the id of the one before is retired, its late events never reach the next, and Stop cancels the current run', async () => {
+  setup();
+  answers.engine_official_offer = OFFER();
+  answers.engine_official_verify = { task_id: 'official-7' };
+  answers.engine_official_cancel = { cancelled: true };
+  official.openOfficial(ROOT);
+  S.official.release = 'v0.7.4';
+  await official.actions['official-preview']();
+  await official.actions['official-verify']();
+  assert.equal(S.official.task_id, 'official-7');
+  emit('official://state', { task_id: 'official-7', state: 'failed', error: { code: 'basalt_official_confirm_changed', params: { detail: 'what was confirmed is no longer what this check would do' }, next: [] } });
+  official.draw();
+  assert.equal(S.official.state, 'failed');
+
+  // try again: a new run, with its own id
+  answers.engine_official_verify = { task_id: 'official-8' };
+  await official.actions['official-change']();
+  assert.equal(S.official.task_id, null, 'the next run does not start with the id of the one before it');
+  await official.actions['official-preview']();
+  await official.actions['official-verify']();
+  assert.equal(S.official.task_id, 'official-8', 'the dialog follows the run it started');
+
+  // a late event of the retired run is not this run's: it neither shows a stage nor ends the dialog
+  emit('official://state', { task_id: 'official-7', state: 'running', stage: 'import', pct: 0.5 });
+  assert.equal(S.official.state, 'running');
+  assert.equal(S.official.importing, false, 'the late stage of the retired run does not touch this one');
+  emit('official://state', { task_id: 'official-7', state: 'done', result: { release: 'v0.7.4', files: 5 } });
+  assert.equal(S.official.state, 'running', 'a late result of the retired run cannot end this run');
+  assert.equal(S.official.result, null);
+
+  // Stop cancels the run this dialog shows - and only that one
+  await official.actions['official-stop']();
+  assert.deepEqual(of('engine_official_cancel').map((c) => c.req), [{ task_id: 'official-8' }], 'the current run, never the retired one');
+  emit('official://state', { task_id: 'official-8', state: 'cancelled', error: { code: 'step_cancelled', params: {} } });
+  official.draw();
+  assert.equal(S.official.state, 'cancelled');
+});
+
+test('Stop while the id of the run is still on its way cancels exactly that run, never a guess', async () => {
+  setup();
+  answers.engine_official_offer = OFFER();
+  let answer;
+  answers.engine_official_verify = () => new Promise((r) => { answer = r; });
+  answers.engine_official_cancel = { cancelled: true };
+  official.openOfficial(ROOT);
+  S.official.release = 'v0.7.4';
+  await official.actions['official-preview']();
+  const run = official.actions['official-verify']();
+  await official.actions['official-stop']();
+  assert.equal(of('engine_official_cancel').length, 0, 'nothing is cancelled before the backend names the run');
+  answer({ task_id: 'official-11' });
+  await run;
+  assert.deepEqual(of('engine_official_cancel').map((c) => c.req), [{ task_id: 'official-11' }], 'the stop goes to the run that was started, as soon as its id is known');
+});
+
+test('a run in flight keeps its dialog, and the keyboard stays on the button that can stop it', async () => {
+  setup();
+  answers.engine_official_offer = OFFER();
+  answers.engine_official_verify = { task_id: 'official-12' };
+  official.openOfficial(ROOT);
+  S.official.release = 'v0.7.4';
+  await official.actions['official-preview']();
+  await official.actions['official-verify']();
+  assert.equal(dlg.dataset.busy, 'true');
+  official.actions['official-close']();
+  assert.equal(dlg.open, true, 'the dialog cannot be closed while its run is in flight');
+  assert.equal(S.official.state, 'running');
+  focused.length = 0;
+  emit('official://state', { task_id: 'official-12', state: 'running', stage: 'fetch', pct: 0.25 });
+  official.draw();
+  assert.ok(drawn().includes('id="official-stop"'), 'the one control that can stop the run is still there');
+  assert.ok(focused.includes('official-stop'), 'a progress redraw keeps the focus on it');
+});
+
 test('inputs that are not the ones the offer was made for are never confirmed', async () => {
   setup();
   answers.engine_official_offer = OFFER();
@@ -330,9 +407,13 @@ test('Enter in the release field asks for the offer, like the button', async () 
 
 test('the dialog is not dismissed while a run is in flight', () => {
   const main = readFileSync(path.join(js, 'main.js'), 'utf8');
-  assert.match(main, /dataset\?\.busy !== 'true'/, 'Escape, the backdrop and the native cancel leave a busy dialog alone');
+  assert.match(main, /dataset\?\.busy !== 'true'/, 'the backdrop and an ordinary Escape leave a busy dialog alone');
+  assert.match(main, /else if \(busyDialog\(e\.target\)\) e\.preventDefault\(\);/, 'the native cancel is cancelled for a busy dialog, or the browser closes it whatever the page says');
+  assert.match(main, /if \(busyDialog\(open\[open\.length - 1\]\)\) \{ e\.preventDefault\(\); return; \}/, 'Escape closes nothing while a busy dialog is on top');
   const src = readFileSync(path.join(js, 'official.js'), 'utf8');
   assert.match(src, /dlg\.dataset\.busy = o\.state === 'running' \? 'true' : 'false'/, 'the dialog says when it is busy');
+  assert.match(src, /if \(S\.official\?\.state === 'running'\) return;/, 'and its own close action refuses while the run is in flight');
+  assert.match(src, /if \(id && retired\.has\(id\)\) return;/, 'a late event of a retired run is never taken for the current one');
 });
 
 test('the IPC routes are the ones the real backend registers, and the demo backend has none of them', () => {
