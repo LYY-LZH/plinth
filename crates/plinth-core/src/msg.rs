@@ -107,7 +107,8 @@ codes! {
     BasaltNativePackLink = "basalt_native_pack_link" ["repo", "file", "size", "sha256"] Text;
     BasaltPackUnverified = "basalt_pack_unverified" ["file", "size", "sha256"] Text;
     // An official Basalt release folder Plinth has never installed on this machine, checked against the official package
-    // through the update chain's own sources and checksums (nothing is fetched before the person confirms it). `source` is
+    // through the update chain's own sources and checksums (no engine package is downloaded and nothing is imported
+    // before the person confirms it; the release and its checksum may be looked up online for the offer). `source` is
     // where the checksum came from, `size` the traffic the operation would cause, `files` how many files of the folder were
     // compared with the package.
     BasaltOfficialOffer = "basalt_official_offer" ["release", "source", "size"] Text;
@@ -117,7 +118,8 @@ codes! {
     BasaltOfficialVerified = "basalt_official_verified" ["release", "folder", "files"] Text;
     // The explicit check was started with a confirmation that does not belong to what it would do now (or with none at
     // all): the folder, the release, the package, its checksum or the traffic changed since the window showed them, so
-    // nothing was fetched and nothing was imported and the check has to be confirmed again. `detail` says what changed.
+    // no engine package was downloaded and nothing was imported and the check has to be confirmed again. `detail` says
+    // what changed.
     BasaltOfficialConfirmChanged = "basalt_official_confirm_changed" ["detail"] WhatWhy;
     StrataNoPleSource = "strata_no_ple_source" ["model", "tensor", "file", "renamed"] WhatWhy;
     // A native Strata package whose companions are not where Plinth looked (issues #75 and #94): the file that is

@@ -445,7 +445,7 @@ impl Updater {
             let mut params = serde_json::Map::new();
             params.insert("release".into(), asked.clone().unwrap_or_else(|| "the latest release".into()).into());
             params.insert("sources".into(), plain_error(&e).into());
-            Error::refused(Code::BasaltOfficialNoSource, format!("Plinth could not read the Basalt release, so nothing was downloaded and nothing was imported: {}", plain_error(&e)), params)
+            Error::refused(Code::BasaltOfficialNoSource, format!("Plinth could not read the Basalt release, so no engine package was downloaded and nothing was imported: {}", plain_error(&e)), params)
         })?;
         let official = f.via == self.gh.api;
         let tag = &rel.tag_name;

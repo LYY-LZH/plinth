@@ -20,7 +20,7 @@ use plinth_engines::{
     install,
     polystrata::PolyStrataAdapter,
     strata::StrataAdapter,
-    EngineId, FoundBuild, HardwareFacts, InstalledBuild, LaunchOptions, Library as EngLibrary, ModelFiles, PrepPlan, SupportLevel,
+    EngineId, FoundBuild, HardwareFacts, InstalledBuild, LaunchOptions, Library as EngLibrary, ModelFiles, PrepPlan, RejectedBuild, SupportLevel,
 };
 use plinth_core::msg::{Code, Coded};
 use plinth_runtime::DownloaderConfig;
@@ -123,8 +123,7 @@ fn level(l: SupportLevel) -> &'static str {
 }
 
 /// One engine row for `engine_list`. Reads the library and the hardware facts only; nothing is scanned or downloaded.
-pub fn info(app: &App, root: &Path, facts: &HardwareFacts, id: EngineId) -> Value {
-    let (role, name) = ("specialist", label(id));
+pub fn info(app: &App, root: &Path, facts: &HardwareFacts, id: EngineId) -> Value {    let (role, name) = ("specialist", label(id));
     let Ok(a) = make_with_scan(app, root, id, true) else { return json!({ "id": id.as_str(), "name": name, "role": role, "installed": false, "note": Value::Null, "size_mb": 0 }) };
     let sup = a.probe_support(facts);
     let installed = installed_for(a.as_ref(), facts);
@@ -135,7 +134,7 @@ pub fn info(app: &App, root: &Path, facts: &HardwareFacts, id: EngineId) -> Valu
         let linked = installed.iter().any(|b| super::engine::same_found_executable(b, &f));
         super::engine::found_json(&f, linked)
     }).collect();
-    found.extend(rejected.into_iter().filter(|r| !r.root.starts_with(root)).map(|r| super::engine::rejected_json(&r)));
+    found.extend(rejected.into_iter().filter(|r| !r.root.starts_with(root) && !already_imported_from(&installed, r)).map(|r| super::engine::rejected_json(&r)));
     let lib = EngLibrary::new(root);
     let plan = install::plan_install_for(&lib, id, facts).ok();
     let missing: u64 = plan.as_ref().map(|p| p.download_bytes()).unwrap_or(0);
@@ -235,6 +234,20 @@ fn installed_for(a: &dyn EngineAdapter, facts: &HardwareFacts) -> Vec<InstalledB
     // A build that runs here is listed even when the catalog would install another one: the CUDA 12.4 build on an RTX 50 runs
     // through the driver's JIT, so it is not hidden from the person who has it (the plan says so).
     a.installed().into_iter().filter(|b| wanted.is_none() || install::usable_build(a.id(), facts, b.build.backend)).collect()
+}
+
+/// Whether this folder is the source of a build that is installed right now and has not changed since the import. Such a
+/// folder is not "found, not yet usable" any more: it was checked and imported, and the explicit check of issue #281 must
+/// not be offered for it a second time.
+///
+/// The evidence is the build's own record and its files (see
+/// [`plinth_engines::engine_build::source_still_is`]): the record names this very folder - a folder of the same name or
+/// version elsewhere is not it - and the files are still the ones the build was made from. Without that evidence (no
+/// build, a build that was uninstalled, a folder that changed or went missing, a record that cannot be read) the folder
+/// stays listed with its reason and its entry.
+fn already_imported_from(installed: &[InstalledBuild], r: &RejectedBuild) -> bool {
+    let Some(exe) = r.exe.as_deref() else { return false };
+    installed.iter().any(|b| b.build.engine == r.engine && plinth_engines::engine_build::source_still_is(b, &r.root, exe))
 }
 
 fn existing_builds(a: &dyn EngineAdapter, root: &Path, facts: &HardwareFacts) -> Vec<FoundBuild> {
@@ -918,6 +931,164 @@ mod budget_env {
 mod tests {
     use super::budget_env::BudgetEnv;
     use super::*;
+
+    // ---- a folder that is the source of an installed build is not offered for a second check ----
+
+    /// A library with one hardlinked Basalt build, and the folder it was imported from, as the import writes them.
+    struct Source {
+        _t: tempfile::TempDir,
+        app_dir: PathBuf,
+        lib: PathBuf,
+        build: PathBuf,
+        folder: PathBuf,
+        copy: PathBuf,
+    }
+
+    fn folder_files() -> Vec<(&'static str, &'static [u8])> {
+        vec![("bin/basalt.exe", b"an executable no pin and no install record vouches for"), ("serve/__init__.py", b"serve tree"), ("LICENSE", b"licence")]
+    }
+
+    fn write_folder(folder: &Path) {
+        for (rel, bytes) in folder_files() {
+            let p = folder.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, bytes).unwrap();
+        }
+    }
+
+    /// The build the import of `folder` leaves: every file hardlinked, the record naming the folder, and the capabilities
+    /// record the import writes right after it.
+    fn import_into(lib: &Path, folder: &Path) -> PathBuf {
+        let dest = lib.join("engines").join("basalt").join("v0.7.4-cuda13");
+        std::fs::create_dir_all(&dest).unwrap();
+        for (rel, _) in folder_files() {
+            let target = dest.join(rel);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::hard_link(folder.join(rel), &target).unwrap();
+        }
+        let meta = plinth_engines::engine_build::BuildMeta {
+            build: plinth_engines::BuildRef { engine: EngineId::Basalt, version: "v0.7.4".into(), backend: plinth_engines::Backend::Cuda13 },
+            commit: None,
+            server_exe_rel: PathBuf::from("bin/basalt.exe"),
+            linked_components: vec![],
+            external_components: vec![],
+            library_components: vec![],
+            imported_from: folder.to_path_buf(),
+        };
+        plinth_engines::engine_build::write_engine_json(&dest, &meta, plinth_engines::InstallMode::Hardlinked, false).unwrap();
+        let build = plinth_engines::engine_build::installed_from(&dest).unwrap();
+        let mut notes = Vec::new();
+        let now = plinth_engines::caps::record::Now::of(&build, &mut notes).unwrap();
+        let rec = plinth_engines::caps::record::Record::new(
+            plinth_engines::caps::record::Key {
+                exe_sha256: plinth_engines::download::sha256_file(&build.server_exe).unwrap(),
+                exe_size: now.exe_size,
+                exe_mtime_ns: now.exe_mtime_ns,
+                control_digest: None,
+            },
+            plinth_engines::caps::record::ControlRecord { state: "not_available".into(), python: None, error: None, files: vec![] },
+        );
+        plinth_engines::caps::record::write(&dest, &rec).unwrap();
+        dest
+    }
+
+    /// The app's own folder, its library, the folder a build was imported from and another copy of the same release.
+    fn source() -> Source {
+        let t = tempfile::tempdir().unwrap();
+        let app_dir = t.path().join("app");
+        let lib = app_dir.join("library");
+        let scan = t.path().join("scan");
+        let folder = scan.join("basalt-v0.7.4-windows-x64");
+        let copy = scan.join("another-copy").join("basalt-v0.7.4-windows-x64");
+        std::fs::create_dir_all(&lib).unwrap();
+        write_folder(&folder);
+        write_folder(&copy);
+        let build = import_into(&lib, &folder);
+        std::fs::write(app_dir.join("settings.json"), r#"{"schema":1,"gateway_port":17870}"#).unwrap();
+        std::fs::write(app_dir.join("desktop-ui.json"), json!({ "engine_scan": [scan.to_string_lossy()] }).to_string()).unwrap();
+        Source { _t: t, app_dir, lib, build, folder, copy }
+    }
+
+    /// The folders of the Basalt row that are listed as "found, not yet usable".
+    fn rejected_roots(s: &Source) -> Vec<String> {
+        let app = App::for_test(&s.app_dir);
+        let row = info(&app, &s.lib, &HardwareFacts::default(), EngineId::Basalt);
+        row["found"].as_array().unwrap().iter().filter(|f| f["usable"] == json!(false)).map(|f| f["root"].as_str().unwrap().to_string()).collect()
+    }
+
+    fn same_folder(a: &Path, b: &Path) -> bool {
+        let full = |p: &Path| std::fs::canonicalize(p).map(|c| c.to_string_lossy().to_ascii_lowercase()).unwrap_or_else(|_| p.to_string_lossy().to_ascii_lowercase());
+        full(a) == full(b)
+    }
+
+    #[test]
+    fn a_folder_that_is_the_source_of_an_installed_build_is_not_listed_again() {
+        let s = source();
+        let listed = rejected_roots(&s);
+        assert!(listed.iter().all(|r| !same_folder(Path::new(r), &s.folder)), "the folder the build was imported from is not offered again: {listed:?}");
+        assert_eq!(listed.len(), 1, "the other copy is still listed: {listed:?}");
+        assert!(same_folder(Path::new(&listed[0]), &s.copy), "{listed:?}");
+    }
+
+    #[test]
+    fn the_same_folder_reached_through_another_spelling_is_not_listed_again() {
+        let s = source();
+        // the folder is scanned through a spelling that goes through a `..` step: it is the same folder
+        let other = s.folder.join("..").join(s.folder.file_name().unwrap());
+        std::fs::write(s.app_dir.join("desktop-ui.json"), json!({ "engine_scan": [other.to_string_lossy()] }).to_string()).unwrap();
+        let listed = rejected_roots(&s);
+        assert!(listed.iter().all(|r| !same_folder(Path::new(r), &s.folder)), "another spelling of the same folder is not a second copy: {listed:?}");
+    }
+
+    #[test]
+    fn a_folder_that_changed_is_listed_again_with_its_reason() {
+        let s = source();
+        // the person adds a file to the folder after the import
+        std::fs::create_dir_all(s.folder.join("tools")).unwrap();
+        std::fs::write(s.folder.join("tools/model_file.py"), b"a file the person added").unwrap();
+        let listed = rejected_roots(&s);
+        assert!(listed.iter().any(|r| same_folder(Path::new(r), &s.folder)), "a folder that changed is listed again: {listed:?}");
+        // and the row keeps its reason
+        let app = App::for_test(&s.app_dir);
+        let row = info(&app, &s.lib, &HardwareFacts::default(), EngineId::Basalt);
+        let entry = row["found"].as_array().unwrap().iter().find(|f| same_folder(Path::new(f["root"].as_str().unwrap()), &s.folder)).unwrap();
+        assert!(entry["reason"].as_str().is_some_and(|r| !r.is_empty()), "{entry}");
+    }
+
+    #[test]
+    fn an_uninstalled_build_brings_the_folder_back() {
+        let s = source();
+        std::fs::remove_dir_all(&s.build).unwrap();
+        let listed = rejected_roots(&s);
+        assert!(listed.iter().any(|r| same_folder(Path::new(r), &s.folder)), "with no build installed, the folder is listed again: {listed:?}");
+    }
+
+    #[test]
+    fn a_refresh_answers_the_same() {
+        let s = source();
+        let first = rejected_roots(&s);
+        let second = rejected_roots(&s);
+        assert_eq!(first, second, "the row does not flicker between two listings");
+        assert_eq!(first.len(), 1, "{first:?}");
+    }
+
+    #[test]
+    fn a_build_that_names_no_folder_leaves_the_folder_listed() {
+        let s = source();
+        // a record that names another folder: the evidence is not about this one
+        let meta = plinth_engines::engine_build::BuildMeta {
+            build: plinth_engines::BuildRef { engine: EngineId::Basalt, version: "v0.7.4".into(), backend: plinth_engines::Backend::Cuda13 },
+            commit: None,
+            server_exe_rel: PathBuf::from("bin/basalt.exe"),
+            linked_components: vec![],
+            external_components: vec![],
+            library_components: vec![],
+            imported_from: s.copy.clone(),
+        };
+        plinth_engines::engine_build::write_engine_json(&s.build, &meta, plinth_engines::InstallMode::Hardlinked, false).unwrap();
+        let listed = rejected_roots(&s);
+        assert!(listed.iter().any(|r| same_folder(Path::new(r), &s.folder)), "a record naming another folder is no evidence for this one: {listed:?}");
+    }
 
     #[test]
     fn basalt_is_listed_and_startable_with_a_default_settings_file() {

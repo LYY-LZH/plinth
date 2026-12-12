@@ -3,8 +3,9 @@
 // A folder the scan lists as "found, not yet usable" is never started, never downloaded for and never imported by the
 // page itself. This dialog is the explicit operation: the person names the release (and, optionally, a package already
 // on this PC), sees what the check would do - where the checksum comes from, what fetching the package would transfer,
-// what is compared and what the next step is - and only then confirms. Nothing is fetched before that, a cancel does
-// nothing, and the backend checks the confirmation against what the run would do now.
+// what is compared and what the next step is - and only then confirms. No engine package is downloaded and nothing is
+// imported before that (the release and its checksum may be looked up online), a cancel does nothing, and the backend
+// checks the confirmation against what the run would do now.
 import { $, esc, ico, openDlg, closeDlg, errorBlock, applyVars } from './util.js';
 import { S, notify, refresh } from './store.js';
 import { api, listen } from './api.js';
@@ -201,7 +202,8 @@ export const actions = {
     o.busy = true;
     draw();
     try {
-      // nothing is fetched by this: the backend answers what the check would do
+      // no engine package is downloaded by this: the backend answers what the check would do (the release and its
+      // checksum may be looked up online for it)
       o.offer = await api.engineOfficialOffer('basalt', o.root, release, pkg);
       o.offerKey = keyOf(o);
       o.state = 'offer';

@@ -190,9 +190,10 @@ pub enum EngineCommand {
         engine: String,
         /// Import only the build in this folder (llama_cpp only; the others are found with --scan).
         dir: Option<PathBuf>,
-        /// Basalt only: check this folder against the official package of a release before importing it. Nothing is
-        /// downloaded until `--yes` is given; without it the command prints the release, where its checksum comes from
-        /// and what fetching the package would transfer, and stops.
+        /// Basalt only: check this folder against the official package of a release before importing it. No engine
+        /// package is downloaded until `--yes` is given; without it the command prints the release, where its checksum
+        /// comes from and what fetching the package would transfer, and stops. The release and its checksum may be
+        /// looked up online for that answer.
         #[arg(long)]
         verify_official: Option<PathBuf>,
         /// The release to check the folder against (`v0.7.3`). Default: the latest release.
@@ -665,8 +666,9 @@ fn scan_list(mut lib: LibraryArgs) -> Res<u8> {
 /// has never installed on this machine.
 ///
 /// It shows the release, where the checksum of its package comes from and what fetching that package would transfer, and
-/// fetches **nothing** until `--yes` is given. A package already on disk that is the official one is used as it is; one
-/// that is not is refused and left alone.
+/// downloads **no engine package** until `--yes` is given (the release and its checksum may be looked up online for that
+/// answer). A package already on disk that is the official one is used as it is, and then no package is downloaded at
+/// all; one that is not is refused and left alone.
 fn import_official(lib: &LibraryArgs, engine: &str, folder: &Path, release: Option<&str>, package: Option<&Path>, yes: bool) -> Res<u8> {
     let id: EngineId = parse_word(engine)?;
     if id != EngineId::Basalt {
@@ -704,7 +706,7 @@ fn import_official(lib: &LibraryArgs, engine: &str, folder: &Path, release: Opti
     }
     if offer.download_bytes() > 0 && !yes {
         if !out::json() {
-            println!("Nothing was downloaded and nothing was imported. Run the same command with --yes to fetch the official package.");
+            println!("No engine package was downloaded and nothing was imported. Run the same command with --yes to fetch the official package.");
         }
         return Ok(exit::CHECK_FAILED);
     }

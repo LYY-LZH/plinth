@@ -9,8 +9,8 @@
 //!
 //! 1. [`BasaltAdapter::official_offer`] asks the update chain ([`Updater::basalt_release_archive`]) what the official
 //!    package of a named release is and which checksum it must have — a pin, the signed engine list, then api.github.com
-//!    itself. It downloads nothing. When a package is already on disk and its bytes are the trusted ones, the offer says
-//!    that nothing has to be fetched.
+//!    itself. It downloads no engine package (the release and its checksum may be looked up online for it). When a
+//!    package is already on disk and its bytes are the trusted ones, the offer says that no package has to be fetched.
 //! 2. [`BasaltAdapter::verify_official_folder`] fetches the package (only after the person confirmed it), checks it against
 //!    that checksum, and compares **every file** of the folder with what the verified package unpacks to.
 //! 3. [`BasaltAdapter::import_official_folder`] imports the folder through the ordinary import path.
@@ -313,7 +313,8 @@ fn compare(folder: &Path, package: &Path, sink: &dyn Progress) -> Result<BTreeMa
 }
 
 impl BasaltAdapter {
-    /// What checking `folder` against the official package of `release` would do — **nothing is downloaded here**.
+    /// What checking `folder` against the official package of `release` would do — **no engine package is downloaded
+    /// here**.
     ///
     /// The release is the one the person names (or the latest one when none is named); it comes from the update chain
     /// ([`Updater::basalt_release_archive`]), which is also where the checksum comes from. A package the person points at is
@@ -338,7 +339,7 @@ impl BasaltAdapter {
             params.insert("sources".into(), "none of them could vouch for the engine package".into());
             return Err(refused(
                 Code::BasaltOfficialNoSource,
-                format!("No source Plinth trusts could vouch for the engine package of Basalt {}, so nothing was downloaded and nothing was imported.", target.release_tag),
+                format!("No source Plinth trusts could vouch for the engine package of Basalt {}, so no engine package was downloaded and nothing was imported.", target.release_tag),
                 params,
             ));
         }

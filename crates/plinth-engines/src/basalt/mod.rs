@@ -1486,7 +1486,7 @@ impl BasaltAdapter {
     pub(crate) fn import_recognised(&self, found: &FoundBuild, is_pinned: bool, release: Option<ReleaseFolder>, pins: &[(&str, u64, &str)], sink: &dyn Progress) -> Result<InstalledBuild> {
         if !is_pinned && release.is_none() {
             return Err(Error::Unsupported(format!(
-                "{} is neither the pinned Basalt {VERSION} build (BUILD-RECEIPT.json / executable hash) nor an official Basalt release (bin/basalt.exe SHA-256). Recognised releases: {}. A later official release is recognised once Plinth has installed that release itself from a checksum it trusts (`plinth engine update`), which records its executable in this library. A folder of a release Plinth has never installed here can be checked against the official package with `plinth engine import --engine basalt --verify-official <folder> --release <tag>`, which shows the release, where its checksum comes from and what fetching the package would transfer, and fetches nothing until you confirm.",
+                "{} is neither the pinned Basalt {VERSION} build (BUILD-RECEIPT.json / executable hash) nor an official Basalt release (bin/basalt.exe SHA-256). Recognised releases: {}. A later official release is recognised once Plinth has installed that release itself from a checksum it trusts (`plinth engine update`), which records its executable in this library. A folder of a release Plinth has never installed here can be checked against the official package with `plinth engine import --engine basalt --verify-official <folder> --release <tag>`, which shows the release, where its checksum comes from and what fetching the package would transfer, and downloads no engine package until you confirm (the release and its checksum may be looked up online).",
                 found.root.display(),
                 pins.iter().map(|(v, _, _)| *v).collect::<Vec<_>>().join(", ")
             )));
@@ -2261,7 +2261,7 @@ impl BasaltAdapter {
         }
         let size = std::fs::metadata(exe).map(|m| m.len()).unwrap_or(0);
         format!(
-            "Plinth cannot tell which official Basalt release {} is: its executable ({} bytes) matches no release Plinth has pinned and no build this library's own install records vouch for, so it is listed and nothing more — nothing in it was started, nothing was downloaded and nothing was imported. To import it, check the folder against the official package first: `plinth engine import --engine basalt --verify-official {} --release <tag>` shows the release, where its checksum comes from and what fetching the package would transfer, and fetches nothing until you confirm.",
+            "Plinth cannot tell which official Basalt release {} is: its executable ({} bytes) matches no release Plinth has pinned and no build this library's own install records vouch for, so it is listed and nothing more — nothing in it was started, nothing was downloaded and nothing was imported. To import it, check the folder against the official package first: `plinth engine import --engine basalt --verify-official {} --release <tag>` shows the release, where its checksum comes from and what fetching the package would transfer, and downloads no engine package until you confirm (the release and its checksum may be looked up online).",
             root.display(),
             size,
             root.display()

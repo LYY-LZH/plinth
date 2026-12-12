@@ -4,6 +4,11 @@ Made by `node tools/proof-basalt-official.mjs`: the real UI modules and styleshe
 127.0.0.1, driven by a stub bridge in a headless Edge window. Fixture data only: no backend, no engine, no download,
 no network beyond the loopback address, and no user data.
 
+The wording of the eyebrow and of the two next-step sentences was changed after these screens were made (the dialog now
+says that the release and its checksum may be looked up online, that no engine package is downloaded and nothing is
+imported before the confirmation, and that a package already on this PC costs no package download). The layout these
+screens show is unchanged; the current words are in `ui/i18n/en.json` and `ui/i18n/zh-CN.json`.
+
 | state | language | window | what it shows | commands the page asked for | file |
 |---|---|---|---|---|---|
 | entry | en | 1280x800 | the Engines page: the folder nothing vouches for, with the entry | (none) | entry-en-1280x800.png |

@@ -7,8 +7,10 @@
 //!
 //! * The folder is never taken from the window on trust. It has to be one the backend's own read-only scan lists as
 //!   "found, not yet usable" (`discover_with_rejected`: no program is started, nothing is fetched).
-//! * [`engine_official_offer`] fetches nothing. It answers the release, where the checksum comes from, the package, the
-//!   traffic fetching it would cause, and the confirmation block that belongs to exactly that answer.
+//! * [`engine_official_offer`] downloads no engine package and imports nothing. It answers the release, where the
+//!   checksum comes from, the package, the traffic fetching it would cause, and the confirmation block that belongs to
+//!   exactly that answer. The release and its checksum may be looked up online for it (the update chain's own sources:
+//!   api.github.com and the mirrors the settings name), which is why nothing here says the dialog is offline.
 //! * [`engine_official_verify`] runs only with that confirmation. It scans again, asks the update chain again and compares
 //!   the folder, the release, the package, its checksum and the traffic with the confirmed ones; anything that changed is
 //!   refused and has to be confirmed again. Only then is the package fetched (unless one on disk is already the trusted
@@ -188,7 +190,7 @@ fn offer_json_of(p: &Parts) -> Value {
 /// window was shown, read from where [`offer_json_of`] writes it (`package.path` and `package.sha256` are under
 /// `package`, the traffic is beside it). A field the answer does not carry, or that is not the kind of value it has to
 /// be, is never equal to anything, and an empty confirmation is never equal to anything either: nothing is relaxed by
-/// a missing key, and nothing is fetched when anything differs.
+/// a missing key, and no engine package is fetched when anything differs.
 fn check_confirmed(confirmed: Option<&Confirmed>, offer: &Value) -> Result<(), UiErr> {
     let Some(c) = confirmed else {
         return Err(changed("nothing was confirmed"));
@@ -337,8 +339,10 @@ fn busy(app: &App) -> bool {
     app.tasks.lock().unwrap().iter().any(|(id, c)| id.starts_with(&format!("{TASK}-")) && !c.done.load(Ordering::SeqCst))
 }
 
-/// What checking `root` against the official package of `release` would do. **Nothing is fetched here**, and nothing is
-/// started: the folder is one the backend's own read-only scan lists, and the answer is the update chain's.
+/// What checking `root` against the official package of `release` would do. **No engine package is downloaded here** and
+/// nothing is started or imported: the folder is one the backend's own read-only scan lists, and the answer is the
+/// update chain's. The release and its checksum are asked of the update chain's own sources, so this can reach
+/// api.github.com (and the mirrors the settings name) when its cache has no answer.
 #[tauri::command]
 pub async fn engine_official_offer(app: A<'_>, req: OfferReq) -> R<Value> {
     only_basalt(&req.engine).map_err(|u| u.plain())?;
@@ -355,8 +359,8 @@ pub async fn engine_official_offer(app: A<'_>, req: OfferReq) -> R<Value> {
     .map_err(|u| u.plain())
 }
 
-/// Runs the check the person confirmed. The confirmation is checked against what the run would do now; nothing is
-/// fetched and nothing is imported when it does not match. Answers the task id at once; the run reports on
+/// Runs the check the person confirmed. The confirmation is checked against what the run would do now; no engine
+/// package is fetched and nothing is imported when it does not match. Answers the task id at once; the run reports on
 /// `official://state` (`running`, then `done`, `failed` or `cancelled`).
 #[tauri::command]
 pub async fn engine_official_verify(handle: AppHandle, app: A<'_>, req: VerifyReq) -> R<Value> {

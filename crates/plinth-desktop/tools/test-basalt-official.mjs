@@ -431,6 +431,24 @@ test('the IPC routes are the ones the real backend registers, and the demo backe
   assert.ok(!/\bhub::|\bremote::|hub_call/.test(src), 'the module adds no gateway or management route');
 });
 
+test('both languages say what may go online and what does not happen before the confirmation', () => {
+  const keys = ['official.eyebrow', 'official.next_step', 'official.next_step_ready', 'msg.basalt_official_confirm_changed.why', 'msg.basalt_official_no_source.why'];
+  for (const [lang, cat] of [['en', en], ['zh-CN', zh]]) {
+    for (const k of keys) {
+      const s = cat[k];
+      assert.ok(/engine package|引擎安装包/.test(s), `${lang} ${k} names the engine package, not "anything": ${s}`);
+      assert.ok(!/nothing fetched|nothing is fetched|nothing was fetched|不会下载任何文件|没有下载任何文件/.test(s), `${lang} ${k} does not claim that nothing at all is fetched: ${s}`);
+      assert.ok(!/\boffline\b|离线/.test(s), `${lang} ${k} does not call the dialog offline: ${s}`);
+    }
+    for (const k of ['official.eyebrow', 'official.next_step', 'official.next_step_ready']) {
+      assert.ok(/online|联网/.test(cat[k]), `${lang} ${k} says that the release and its checksum may be looked up online: ${cat[k]}`);
+      assert.ok(/imported|导入/.test(cat[k]), `${lang} ${k} says that nothing is imported before the confirmation: ${cat[k]}`);
+    }
+    // a package already on this PC is used as it is: no package is downloaded for it
+    assert.ok(/already on disk|磁盘上已有/.test(cat['official.next_step_ready']) && /No engine package is downloaded|不会下载引擎安装包/.test(cat['official.next_step_ready']), `${lang}: a package on disk costs no package download: ${cat['official.next_step_ready']}`);
+  }
+});
+
 test('both languages carry every word of the dialog and the re-confirmation message', () => {
   const keys = Object.keys(en).filter((k) => k.startsWith('official.'));
   assert.ok(keys.length >= 30, `the dialog has its own keys (${keys.length})`);
