@@ -2,6 +2,8 @@
 import { $, esc, ico, toast, bad, go, gb, hint, applyVars, copyButton, errorBlock, confirmDialog, ENGINE_NAME } from '../util.js';
 import { CTX_MIN, CTX_STEP, ctxMax, ctxClamp, ctxCommit } from '../ctxlen.js';
 import { parseExtraArgs, formatExtraArgs } from '../extraargs.js';
+import { isTypedNumber, parseDraft, sameValue, markDraft, isDraft, clearDraft, hasDraft, watchPointer, afterPress } from '../numinput.js';
+import { imeKeystroke } from '../compose.js';
 import { S, cardOf, fileOf, setCurrent, instanceBusy, notify } from '../store.js';
 import { H, fitText, rawDetails, PRESET_NAME, ENGINE_LABEL, idOf, fitNow, extraRows, ensureModels, ensureMeta, saveProfile, deleteProfile, setDefaultProfile, profileText, profileNameProblem } from '../hub.js';
 import { api } from '../api.js';
@@ -118,8 +120,11 @@ export function argv() {
   return a.join(' ');
 }
 
-const dirty = () => JSON.stringify(T.vals) !== T.saved;
+const dirty = () => JSON.stringify(T.vals) !== T.saved || hasDraft(el());
 const locked = () => instanceBusy();
+/** The model a draft belongs to: a draft of one model is never committed into another's values. */
+const modelToken = () => `${S.current?.repo}|${S.current?.file}`;
+watchPointer();
 
 /* ---------- saved launch profiles ---------- */
 // A profile is a named set of launch options kept in the model's own folder (plinth.model.json): engine, preset, context
@@ -250,7 +255,41 @@ function devicesControl(v, c, d) {
 /** The ceiling of the field and the slider for this model, with the number it already holds as the fallback probe fails. */
 const ctxCeiling = () => ctxMax(T.probe, T.vals?.ctx);
 
+/** The unsaved-changes marks and the Save button follow a draft, without redrawing the page under the box. */
+function syncPending() {
+  const root = el(), d = dirty(), save = root?.querySelector('[data-action="tune-save"]');
+  const badge = root?.querySelector('#dirty');
+  if (badge) { badge.className = `badge ${d ? 'sand' : 'sage'}`; badge.textContent = d ? t('tuning.unsaved_changes') : t('common.saved'); }
+  if (save) { if (d && !locked()) save.removeAttribute('aria-disabled'); else save.setAttribute('aria-disabled', 'true'); }
+  const bar = root?.querySelector('.save-bar .t-meta');
+  if (bar) bar.textContent = d ? t('tuning.changes_not_saved_yet') : t('tuning.current_settings_saved');
+}
+
+/**
+ * Every number box commits, once: the text is judged by the rule the save itself uses, the last legal value is what
+ * the screen keeps and the box shows, and text that is not a legal value is not committed at all. A draft of another
+ * model is dropped, never carried over. Returns what changed, so the caller redraws once.
+ */
+function commitNumbers() {
+  const root = el(), token = modelToken();
+  let changed = false, dropped = false;
+  for (const box of root?.querySelectorAll('input[data-draft]') || []) {
+    const k = box.dataset.p;
+    if (!isDraft(box, token)) { clearDraft(box); dropped = true; continue; }
+    const r = parseDraft(box.value, k);
+    clearDraft(box);
+    if (!r.ok) { box.value = String(T.vals[k] ?? ''); continue; }
+    const before = T.vals[k];
+    T.vals[k] = r.value;
+    if (box.value !== String(r.value)) box.value = String(r.value);
+    if (!sameValue(before, r.value)) changed = true;
+  }
+  syncPending();
+  return { changed, dropped };
+}
+
 export async function render() {
+  stopRefresh();
   const ok = await ensure();
   if (!ok) {
     el().innerHTML = `<div class="page-head"><div><p class="t-eyebrow">${t('prepare.eyebrow')}</p><h1 class="t-display" id="h-tuning" tabindex="-1">${t('common.run_options')}</h1></div><p class="t-meta">${t('prepare.custom_intro')}</p></div><div class="chips"><button class="btn btn-ghost sm" data-action="goto" data-to="prepare">${t('prepare.back_to_confirmation')}</button></div><section class="card"><p class="t-item">${t('common.no_model_chosen_yet')}</p><p class="t-meta">${t('tuning.parameters_follow_the_model_pick')}</p><div><button class="btn btn-primary" data-action="goto" data-to="models/find">${ico('discover', true)}${t('common.choose_a_model')}</button></div></section>`;
@@ -353,6 +392,9 @@ export async function render() {
 function $$meter() { el().querySelectorAll('.meter i').forEach((i) => i.style.setProperty('--w', Math.max(0.001, +i.dataset.w))); }
 
 export function update(what) {
+  // A box someone is typing in is never replaced: the draft would be lost, and so would the click under the pointer.
+  // The redraw the draft's own commit asks for brings everything up to date.
+  if (hasDraft(el())) return;
   if (what === 'hub') {
     // do not rebuild the page under a name or a number being typed
     const a = document.activeElement;
@@ -376,6 +418,7 @@ export const actions = {
     P.name = name;
     const why = profileNameProblem(name, profilesOf().map((p) => p.name));
     if (why) { fail('new', why); bad(b); return render(); }
+    commitNumbers(); stopRefresh();
     try { await saveProfile(id, profileFromOptions(name)); P.name = ''; P.err = ''; P.errAt = ''; toast(t('tuning.saved_as_profile', { name }), 'save'); }
     catch (e) { fail('new', e.message); bad(b); }
     render();
@@ -415,17 +458,23 @@ export const actions = {
     try { await deleteProfile(curId(), name); P.err = ''; P.errAt = ''; toast(t('tuning.deleted', { name }), 'success'); } catch (e) { fail(name, e.message); bad(b); }
     render();
   },
-  async 'tune-reset'() { const c = cardOf(S.current.repo); T.vals = defaults(c, fileOf(c, S.current.file)); render(); toast(t('tuning.restored_recommended_values'), 'reset'); },
-  async 'tune-copy'(b) { copyButton(b, argv()); },
+  async 'tune-reset'() {
+    const c = cardOf(S.current.repo);
+    for (const box of el()?.querySelectorAll('input[data-draft]') || []) clearDraft(box);
+    T.vals = defaults(c, fileOf(c, S.current.file)); render(); toast(t('tuning.restored_recommended_values'), 'reset');
+  },
+  async 'tune-copy'(b) { if (commitNumbers().changed) refresh(); copyButton(b, argv()); },
   // The extra arguments are judged where they were typed (js/extraargs.js, the same rules the backend enforces at the
   // start): a refusal is said here and nothing is saved or started, never silently dropped. `tune-start` judges again,
   // because the field may have been left with text that parses differently than it reads.
   async 'tune-save'(b) {
+    commitNumbers(); stopRefresh();
     if (!extraOk(b)) return;
     await save(); toast(t('tuning.parameters_saved')); render();
   },
   // A tuning control the engine has no option for is disabled, and the reason is in its `why` line; nothing to do here.
   async 'tune-start'(b) {
+    commitNumbers(); stopRefresh();
     if (!extraOk(b)) return;
     await save();
     try { await api.start(S.current.repo, S.current.file, S.current.engine, T.vals, null, S.current.revision); go('workspace'); } catch (e) { bad(b, e.message); }
@@ -452,6 +501,9 @@ export function onInput(e) {
   if (e.target.id === 'prof-preset' && el().contains(e.target)) { P.preset = e.target.value; return; }
   const k = e.target.dataset?.p; if (!k || !T.vals || !e.target.closest('[data-view=tuning]')) return;
   const box = e.target;
+  // A number being typed is a draft (js/numinput.js): the box keeps its text, the unsaved marks follow it, and
+  // nothing is redrawn, re-estimated or asked of the engine until the box is left.
+  if (isTypedNumber(box)) { markDraft(box, modelToken()); syncPending(); return; }
   // The typed context reaches the slider at once, but the page is not redrawn while the field has focus: a rebuild would
   // clamp "2" on the way to "262144". A number both controls can show is applied here; anything else waits for the
   // commit on change (onChange below).
@@ -483,18 +535,38 @@ export function onChange(e) {
   const box = e.target;
   if (!box || !T.vals || !el().contains(box)) return;
   if (box.id === 'p-extra_args') { onExtra(box, true); return; }
-  if (box.id !== 'ctx-num') return;
+  if (box.id !== 'ctx-num') {
+    if (isTypedNumber(box) && commitNumbers().changed) refresh();
+    return;
+  }
   const next = ctxCommit(box.value, ctxCeiling(), T.vals.ctx);
   T.vals.ctx = next;
   setCtx(next);
   refresh();
 }
 
+/** Enter commits the box it is in (a browser fires `change` on Enter only inside a form). */
+export function onKey(e) {
+  const box = e.target;
+  if (e.key !== 'Enter' || !isTypedNumber(box) || !el().contains(box)) return;
+  // Enter that picks an input method's candidate is not a commit (js/compose.js)
+  if (imeKeystroke(e)) return;
+  if (commitNumbers().changed) refresh();
+}
+
 // cheap partial refresh: estimate, command, dirty flag. The scroll position and the focused control are kept, so a number
 // can be dragged or typed past a redraw. 120 ms is the shortest pause that does not redraw between two keystrokes.
 function refresh() {
-  clearTimeout(onInput.t); onInput.t = setTimeout(() => { const y = $('#main').scrollTop, id = document.activeElement?.id; render().then(() => { $('#main').scrollTop = y; if (id) $('#' + id)?.focus(); }); }, 120);
+  stopRefresh();
+  refresh.t = afterPress(120, () => {
+    // a draft is never replaced: the box that holds it redraws the page when it commits
+    if (hasDraft(el())) return;
+    const y = $('#main').scrollTop, id = document.activeElement?.id;
+    render().then(() => { $('#main').scrollTop = y; if (id) $('#' + id)?.focus(); });
+  });
 }
+/** A redraw that is still waiting has nothing left to do once another one starts. */
+function stopRefresh() { refresh.t?.cancel(); refresh.t = null; }
 
 /* The extra-arguments field (issue #74): the typed text is parsed as it is left, shown in the command preview, and
  * kept in the values the save sends. A refusal is said in the field and keeps the last good list, so Save and Start

@@ -5,6 +5,8 @@
 import { $, esc, ico, toast, bad, go, gb, hint, applyVars, copyButton, errorBlock, confirmDialog, ENGINE_NAME } from '../util.js';
 import { CTX_MIN, CTX_STEP, ctxMax, ctxClamp, ctxCommit } from '../ctxlen.js';
 import { parseExtraArgs, formatExtraArgs } from '../extraargs.js';
+import { isTypedNumber, parseDraft, sameValue, markDraft, isDraft, clearDraft, hasDraft, watchPointer, afterPress } from '../numinput.js';
+import { imeKeystroke } from '../compose.js';
 import { S, cardOf, card, loadLibrary } from '../store.js';
 import { H, ask, fitNow, fitText, rawDetails, extraRows, ensureModels, ensureMeta, settingsOf, saveProfile, profileNameProblem, PRESET_NAME } from '../hub.js';
 import { api } from '../api.js';
@@ -46,7 +48,11 @@ const deviceMode = (v) => (Array.isArray(v) ? 'chosen' : v === 'cpu' ? 'cpu' : '
 // The preset is a launch choice of its own (it is in the file), so a page is unsaved when either the preset or a value
 // changed: comparing only `T.vals` left a new preset with no Save to press (it was never written).
 const snapshot = () => JSON.stringify([T.preset, T.vals]);
-const dirty = () => snapshot() !== T.saved;
+// A number being typed is a draft (js/numinput.js), and an uncommitted draft is an unsaved change too.
+const dirty = () => snapshot() !== T.saved || hasDraft(el());
+/** The model a draft belongs to: a draft of one model is never committed into another's file. */
+const modelToken = () => T.id;
+watchPointer();
 // The model the engine is holding right now (running, starting or stopping), or null. `liveState` is the guard that
 // keeps the bar and the start action from offering a second start for a model that already has one.
 function instOf() {
@@ -319,6 +325,7 @@ async function recover(replace, button) {
   const problem = T.problem, model = T.id;
   if (T.busy || T.reading || !problem?.recoverable || !problem.fingerprint) return;
   if (replace && (!(dirty() || T.file_) || !extraOk(button) || rawConflicts().length)) return;
+  commitNumbers(); stopRefresh();
   const file = replace ? toFile() : null;
   const title = replace ? t('params.backup_replace') : t('params.backup_reset');
   const ok = await confirmDialog({ title, ok: title, danger: true,
@@ -591,6 +598,7 @@ function controlsHtml() {
 let libAsked = 0;
 
 export async function render() {
+  stopRefresh();
   ensureModels();
   if (!libAsked && !(S.library || []).length && !S.libraryIndexing) { libAsked = 1; loadLibrary().catch(() => { /* the page words the failure */ }); }
   const link = deepId();
@@ -727,8 +735,10 @@ export async function render() {
 
 /* ---------- partial refresh ---------- */
 function refresh() {
-  clearTimeout(refresh.t);
-  refresh.t = setTimeout(() => {
+  stopRefresh();
+  refresh.t = afterPress(120, () => {
+    // a draft is never replaced: the box that holds it redraws the page when it commits
+    if (hasDraft(el())) return;
     const y = $('#main').scrollTop, id = document.activeElement?.id;
     const q = $('#params-q')?.value ?? T.q;
     T.q = q;
@@ -738,7 +748,45 @@ function refresh() {
       $('#main').scrollTop = y;
       if (id && id !== 'params-q') $('#' + id)?.focus();
     });
-  }, 120);
+  });
+}
+/** A redraw that is still waiting has nothing left to do once another one starts. */
+function stopRefresh() { refresh.t?.cancel(); refresh.t = null; }
+
+/** The unsaved-changes badge and the Save button follow a draft, without redrawing the page under the box. */
+function syncPending() {
+  const root = el();
+  if (!root || T.problem || T.conflict) return;
+  const d = dirty(), raw = rawConflicts().length > 0, save = root.querySelector('#params-save'), badge = root.querySelector('#params-dirty');
+  if (badge) {
+    badge.className = `badge ${raw ? 'sand' : d ? 'sand' : 'sage'}`;
+    badge.textContent = raw ? t('params.badge_raw_conflict') : d ? t('tuning.unsaved_changes') : t('common.saved');
+  }
+  if (save) { if (!raw && d && !T.busy) save.removeAttribute('aria-disabled'); else save.setAttribute('aria-disabled', 'true'); }
+}
+
+/**
+ * Every number box commits, once: the text is judged by the rule the save itself uses, the last legal value is what
+ * the file will hold and the box shows, and text that is not a legal value is not committed at all. A draft of another
+ * model is dropped, never carried over. Returns what changed, so the caller redraws once.
+ */
+function commitNumbers() {
+  const root = el(), token = modelToken();
+  let changed = false, dropped = false;
+  for (const box of root?.querySelectorAll('input[data-draft]') || []) {
+    const k = box.dataset.p;
+    if (!isDraft(box, token)) { clearDraft(box); dropped = true; continue; }
+    const r = parseDraft(box.value, k);
+    clearDraft(box);
+    if (!r.ok) { box.value = String(T.vals[k] ?? ''); continue; }
+    const before = T.vals[k];
+    T.vals[k] = r.value;
+    if (k) T.touched.add(k);
+    if (box.value !== String(r.value)) box.value = String(r.value);
+    if (!sameValue(before, r.value)) changed = true;
+  }
+  syncPending();
+  return { changed, dropped };
 }
 
 function applyFilter() {
@@ -791,11 +839,13 @@ function extraOk(btn) {
 /* ---------- actions ---------- */
 export const actions = {
   async 'params-save'(b) {
+    commitNumbers(); stopRefresh();
     if (!extraOk(b) || rawConflicts().length || T.conflict || T.problem) return;
     const ok = await save();
     if (ok) { T.err = ''; render(); } else if (T.conflict) render(); else { bad(b); render(); }
   },
   async 'params-save-start'(b) {
+    commitNumbers(); stopRefresh();
     if (!extraOk(b) || rawConflicts().length || T.conflict || T.problem) return;
     // Never a start while the engine holds a model: this one's own would be a second start, another model's would stop
     // it first (there is no silent switch from a parameter page).
@@ -806,6 +856,7 @@ export const actions = {
     try { await api.start(T.repo, T.file, T.engine, null, null, rowFor(T.id)?.revision); go('workspace'); } catch (e) { T.err = e.message; bad(b, e.message); render(); }
   },
   async 'params-save-profile'(b) {
+    commitNumbers(); stopRefresh();
     if (rawConflicts().length || T.conflict || T.problem) return;
     const name = ($('#params-prof-name')?.value || '').trim();
     // The name is checked against the profiles the model has *on disk*, read fresh: a cached (or never read) list let a
@@ -833,6 +884,7 @@ export const actions = {
   async 'params-revert'() {
     const ok = await confirmDialog({ title: t('params.revert_title'), body: `<p>${t('params.revert_body')}</p>`, ok: t('params.revert') });
     if (!ok) return;
+    for (const box of el()?.querySelectorAll('input[data-draft]') || []) clearDraft(box);
     T.vals = fromFile(T.file_);
     T.preset = T.file_?.preset || 'balanced';
     T.vals.alias = T.file_?.alias || '';
@@ -876,6 +928,7 @@ export const actions = {
     toast(t('params.disk_version'), 'reset');
   },
   async 'params-force-save'(b) {
+    commitNumbers(); stopRefresh();
     if (!extraOk(b) || rawConflicts().length) return;
     if (!T.conflict) return;
     const expected = T.conflict.disk?.fingerprint || null;
@@ -903,9 +956,9 @@ export const actions = {
     n.scrollIntoView({ block: 'center' });
     if (typeof n.focus === 'function') n.focus();
   },
-  'params-raw-drop'(b) { dropRaw(b.dataset.k); T.err = ''; render(); },
-  'params-raw-use'(b) { useRaw(b.dataset.k); T.err = ''; render(); },
-  'params-copy'(b) { copyButton(b, argv()); },
+  'params-raw-drop'(b) { commitNumbers(); stopRefresh(); dropRaw(b.dataset.k); T.err = ''; render(); },
+  'params-raw-use'(b) { commitNumbers(); stopRefresh(); useRaw(b.dataset.k); T.err = ''; render(); },
+  'params-copy'(b) { if (commitNumbers().changed) refresh(); copyButton(b, argv()); },
 };
 
 /* ---------- input and change ---------- */
@@ -913,7 +966,8 @@ export function onInput(e) {
   const box = e.target;
   if (box.id === 'params-q') { T.q = box.value; applyFilter(); return; }
   if (!T.vals || !el().contains(box)) return;
-  if (box.dataset?.p) T.touched.add(box.dataset.p);
+  // a typed number is marked as moved when it commits (js/numinput.js), not while it is still a draft
+  if (box.dataset?.p && !isTypedNumber(box)) T.touched.add(box.dataset.p);
   if (box.id === 'p-preset') { T.preset = box.value; return render(); }
   if (box.id === 'p-devices-mode') {
     const all = cardsOf();
@@ -929,6 +983,9 @@ export function onInput(e) {
   }
   const k = box.dataset?.p;
   if (!k) return;
+  // A number being typed is a draft (js/numinput.js): the box keeps its text, the unsaved marks follow it, and
+  // nothing is redrawn, re-estimated or asked of the engine until the box is left.
+  if (isTypedNumber(box)) { markDraft(box, modelToken()); syncPending(); return; }
   if (box.id === 'p-extra_args') { onExtra(box); return; }
   if (box.id === 'ctx-num') {
     const n = ctxClamp(box.value, ctxCeiling());
@@ -952,14 +1009,29 @@ export function onChange(e) {
   const box = e.target;
   if (!box || !T.vals || !el().contains(box)) return;
   if (box.id === 'p-extra_args') { onExtra(box, true); return; }
-  if (box.id !== 'ctx-num') return;
+  if (box.id !== 'ctx-num') {
+    if (isTypedNumber(box) && commitNumbers().changed) refresh();
+    return;
+  }
   const next = ctxCommit(box.value, ctxCeiling(), T.vals.ctx);
   T.vals.ctx = next;
   setCtx(next);
   refresh();
 }
 
+/** Enter commits the box it is in (a browser fires `change` on Enter only inside a form). */
+export function onKey(e) {
+  const box = e.target;
+  if (e.key !== 'Enter' || !isTypedNumber(box) || !el().contains(box)) return;
+  // Enter that picks an input method's candidate is not a commit (js/compose.js)
+  if (imeKeystroke(e)) return;
+  if (commitNumbers().changed) refresh();
+}
+
 export function update(what) {
+  // A box someone is typing in is never replaced: the draft would be lost, and so would the click under the pointer.
+  // The redraw the draft's own commit asks for brings everything up to date.
+  if (hasDraft(el())) return;
   if (what === 'hub') {
     const a = document.activeElement;
     if (a && /^p-|^ctx-num$|^params-/.test(a.id) && el().contains(a)) return;
