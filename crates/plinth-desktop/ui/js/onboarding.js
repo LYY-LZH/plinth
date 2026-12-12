@@ -7,7 +7,7 @@ import { parse } from './routes.js';
 import { autoOpen, nextStep, pageStep, replied, resumeStep, steps, topicStep, transferStep } from './tutorial.js';
 import { t } from './i18n.js';
 import { NET, diagnose, shortLine, suggestion, firstRunPending, remember, patchOf, markApplied } from './netdiag.js';
-import { advance, capture, iconOf, nextTask, railHtml, reset } from './guidemotion.js';
+import { advance, capture, interrupt, iconOf, nextTask, railHtml, reset } from './guidemotion.js';
 
 const dlg = () => $('#onb');
 const dock = () => $('#guide');
@@ -128,6 +128,7 @@ export function open(step = 0, readOnly = false) {
 }
 
 function welcome() {
+  interrupt(dock());
   clearTarget();
   dock().hidden = true;
   active = { id: 'welcome' };
@@ -193,13 +194,16 @@ function show(id, path = steps[id]?.[0] || location.hash.slice(2), push = true) 
   if (location.hash === '#/' + path) locate();
 }
 
-function paint(missing = false) {
+function paint(missing = false, patch = false) {
   const { id } = active;
   const next = sequence[id];
   const done = id === 'done';
   const upcoming = nextTask(id);
   dock().hidden = false;
-  dock().innerHTML = `${railHtml(readOnlySession)}
+  const html = `<div class="guide-track">
+      ${railHtml(readOnlySession)}
+      ${done ? button('help', 'more', 'primary', true) : ''}
+    </div>
     <div class="guide-tasks">
       <div class="guide-row is-current" data-task="${id}">
         <span class="guide-row-ico">${ico(iconOf(id), true)}</span>
@@ -208,17 +212,23 @@ function paint(missing = false) {
           <p class="t-meta">${label(missing ? 'missing' : id + '.body')}</p>
         </div>
       </div>
-      ${upcoming ? `<div class="guide-row is-next" data-task="${upcoming}" aria-hidden="true"><span class="guide-row-ico">${ico(iconOf(upcoming), true)}</span><p class="t-meta">${label(upcoming + '.title')}</p></div>` : ''}
     </div>
+    ${upcoming ? `<div class="guide-row is-next" data-task="${upcoming}" aria-hidden="true"><span class="guide-row-ico">${ico('chevron-right', true)}</span><p class="t-meta">${label(upcoming + '.title')}</p></div>` : ''}
     <div class="guide-actions">
       ${history.length && !done ? `<button class="btn btn-ghost sm" data-action="guide-back">${t('onb.back')}</button>` : ''}
-      ${done ? button('help', 'more', 'outline', true) : missing ? button('find', 'start.find') :
+      ${done ? '' : missing ? button('find', 'start.find') :
         `<button class="btn btn-outline sm" data-action="guide-focus">${label('locate')}</button>`}
       ${!missing && next ? button(next, 'next', 'primary', true) : ''}
       ${id === 'find' ? button('import', 'start.import') : ''}
       ${['logs', 'failed', 'downloads', 'libraryError'].includes(id) ? button('settings', 'diagnose') : ''}
       <button class="btn btn-ghost sm" data-action="onb-skip">${done ? t('common.close') : label('skip')}</button>
     </div>`;
+  if (!patch) { dock().innerHTML = html; return; }
+  // Async target discovery must preserve title focus and the incoming row's timeline.
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  dock().querySelector('.guide-text p').textContent = template.content.querySelector('.guide-text p').textContent;
+  dock().querySelector('.guide-actions').replaceWith(template.content.querySelector('.guide-actions'));
 }
 
 function locate(focus = false) {
@@ -230,7 +240,7 @@ function locate(focus = false) {
   highlighted = [...panel.querySelectorAll(selector)].find((el) => el.getClientRects().length);
   const missing = !highlighted;
   const wasMissing = !dock().querySelector('[data-action="guide-focus"]');
-  if (missing !== wasMissing) paint(missing);
+  if (missing !== wasMissing) paint(missing, true);
   if (missing) return;
   highlighted.classList.add('guide-target');
   if (focus) {
@@ -240,7 +250,8 @@ function locate(focus = false) {
     }
     highlighted.focus({ preventScroll: true });
   }
-  highlighted.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+  // Automatic hints must not scroll the page heading out of view. Explicit Locate still reveals the target.
+  if (focus) highlighted.scrollIntoView({ block: 'nearest', behavior: 'instant' });
 }
 
 export function routed() {
@@ -294,7 +305,7 @@ export function update(what) {
 
 export function relang() {
   if (active?.id === 'welcome') render();
-  else if (active) { paint(); locate(); }
+  else if (active) { interrupt(dock()); paint(); locate(); }
 }
 
 export function onKey(e) {

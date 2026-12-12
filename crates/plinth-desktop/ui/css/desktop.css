@@ -762,13 +762,6 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
   display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-8);
 }
 .guide-topics { margin-top: var(--space-12); }
-#guide:not([hidden]) {
-  flex: none; display: flex; align-items: center; flex-wrap: wrap;
-  gap: var(--space-12); padding: var(--space-14) var(--space-16);
-  margin: 0 var(--space-16) var(--space-8); border: 1px solid var(--color-hairline);
-  border-radius: var(--radius-tile); background: var(--color-chip);
-  max-height: 34vh; overflow: auto;
-}
 #guide-title:focus, #onb-t:focus { outline: none; }
 .guide-text { flex: 1 1 320px; }
 .guide-text p { margin-top: var(--space-4); }
@@ -780,7 +773,6 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
   .topbar { gap: var(--space-4); flex-wrap: wrap; }
   .top-actions { margin-left: auto; flex-wrap: wrap; gap: var(--space-4); }
   .help-tour .hl-row { flex-wrap: wrap; }
-  #guide:not([hidden]) { gap: var(--space-8); padding: var(--space-12); }
 }
 @media (prefers-reduced-motion: reduce) {
   #onb.onb[open], .guide-target { animation: none; transition: none; }

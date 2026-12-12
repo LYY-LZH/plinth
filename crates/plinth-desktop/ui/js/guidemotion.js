@@ -1,8 +1,5 @@
-// The guide bar's progress (item 365). A task row that is finished lets its words go, its rounded ground gathers into
-// the icon dot, and that dot flies — with a little momentum, along a curve — into the next free place of the progress
-// rail, while the row after it moves up into the place it left and takes focus. When the last node has landed the
-// nodes gather into one short capsule with a check, which holds for a moment and then unfolds into the real primary
-// action.
+// A completed step folds into its icon. The icon docks above the copy, and the
+// final rail opens into the real button in that same slot.
 //
 // What this module decides, and what it must never decide:
 //   * onboarding.js says which step is on screen; nothing here reads the saved onboarding step, so a resumed or
@@ -32,7 +29,7 @@ const MILESTONE = { prepare: 1, progress: 2, chat: 3, running: 3 };
 const NEXT_TASK = { find: 'prepare', import: 'prepare', library: 'prepare', prepare: 'progress', progress: 'chat' };
 const ICON = {
   find: 'search', import: 'folder', library: 'folder', indexing: 'folder', libraryError: 'warning',
-  prepare: 'prepare', progress: 'download', waiting: 'clock', failed: 'warning',
+  prepare: 'tuning', progress: 'download', waiting: 'clock', failed: 'warning',
   chat: 'chat', running: 'start', done: 'check',
 };
 
@@ -69,8 +66,7 @@ let snap = null;      // where the row on screen was before the last repaint
 let generation = 0;   // a superseded flight must not land on the picture that replaced it
 let live = { anims: [], els: [] };
 let spent = false;    // the rail has become the primary action: it is not drawn again
-let gated = null;
-const timers = new Set();    // the bar whose next row is still waiting for the finished row's words to go
+const timers = new Set();
 
 const reduced = () => !!(typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 const tok = (name) => (typeof getComputedStyle === 'function' ? getComputedStyle(document.documentElement).getPropertyValue(name).trim() : '');
@@ -104,15 +100,15 @@ export const railHtml = (hidden) => (hidden || spent ? ''
 /** Remembers where the row on screen is, before onboarding.js replaces the bar's markup. */
 export function capture(dock) {
   const row = dock?.querySelector?.('.guide-row.is-current');
-  if (!row) { snap = null; return; }
+  if (!row || dock.hidden) { snap = null; return; }
   const ico = row.querySelector('.guide-row-ico') || row;
-  const next = dock.querySelector('.guide-row.is-next');
+
   snap = {
     row: box(row),
     ico: box(ico),
     icon: ico.innerHTML || '',
     text: row.querySelector('.guide-text')?.innerHTML || '',
-    next: next ? box(next) : null,
+    opacity: typeof getComputedStyle === 'function' ? getComputedStyle(row).opacity : '1',
   };
 }
 
@@ -134,27 +130,34 @@ export function advance(dock, id, { replay = false } = {}) {
   for (const i of gained) earned[i] = true;
   if (!gained.length) {
     // A move that proves nothing still ends a capsule that was stretching over the bar.
-    if (live.els.length) { finish(); paintDots(dock); }
+    if (live.els.length) interrupt(dock);
     return 0;
   }
   // A superseded flight settles at once, with the nodes it was carrying; this move's own nodes then travel.
-  if (live.anims.length || flying.length) finish();
+  if (live.anims.length || flying.length) { finish(); paintDots(dock); }
   if (!dock || reduced() || !s || typeof document === 'undefined' || !dock.animate) {
     for (const i of gained) landed[i] = true;
     paintDots(dock);
-    if (id === 'done') settle(dock);
+    if (id === 'done') reveal(dock);
     return gained.length;
   }
   fly(dock, gained, id, s);
   return gained.length;
 }
 
-/** The next row stays out of sight until the finished row's words are gone. The gate lives on the bar, so a repaint
- *  of the bar's markup (a language change, a target that is not there) cannot let the two rows overlap. */
-function gate(dock, on) {
-  if (on) { if (dock?.dataset) { dock.dataset.guideIn = '1'; gated = dock; } return; }
-  if (gated?.dataset) delete gated.dataset.guideIn;
-  gated = null;
+// The button is mounted and hit-testable from frame one. Pointer or keyboard intent
+// ends the decoration immediately, including during the pause on the check.
+let listeners;
+function reveal(dock) {
+  spent = true;
+  dock?.querySelector?.('.guide-rail')?.remove();
+  dock?.querySelector?.('[data-guide-primary]')?.style.removeProperty?.('opacity');
+}
+
+export function interrupt(dock) {
+  finish();
+  paintDots(dock);
+  if (lastId === 'done') reveal(dock);
 }
 
 /** Stops every flight at once and leaves the state it was flying to in place. */
@@ -162,7 +165,7 @@ function finish() {
   generation += 1;
   for (const t of timers) clearTimeout(t);
   timers.clear();
-  gate(null, false);
+  listeners?.abort();
   for (const a of live.anims) { try { a.cancel(); } catch { /* already finished */ } }
   for (const el of live.els) el.remove?.();
   live = { anims: [], els: [] };
@@ -183,12 +186,24 @@ function fly(dock, nodes, id, s) {
   const enter = curve('--motion-ease-enter'), move = curve('--motion-ease-move'), exit = curve('--motion-ease-exit');
 
   // The row that is finished stays where it was while its words go; its rounded ground gathers into the icon's box.
-  gate(dock, true);
+  listeners = new AbortController();
+  const options = { signal: listeners.signal };
+  const stop = () => interrupt(dock);
+  window.addEventListener?.('resize', stop, options);
+  window.matchMedia?.('(prefers-reduced-motion: reduce)').addEventListener?.('change', stop, options);
+  dock.addEventListener?.('scroll', stop, options);
+  if (id === 'done') {
+    const primary = dock.querySelector('[data-guide-primary]');
+    if (primary) {
+      primary.style.opacity = '0';
+      for (const event of ['pointerenter', 'focus', 'pointerdown']) primary.addEventListener?.(event, stop, options);
+    }
+  }
   const ghost = document.createElement('div');
   ghost.className = 'guide-ghost';
   ghost.setAttribute('aria-hidden', 'true');
   ghost.style.cssText = `left:${s.row.left}px;top:${s.row.top}px;width:${s.row.width}px;height:${s.row.height}px`;
-  ghost.innerHTML = `<div class="guide-ghost-row"><span class="guide-row-ico">${s.icon}</span><div class="guide-text">${s.text.replace(/sid="[^"]*"/g, '')}</div></div>`;
+  ghost.innerHTML = `<div class="guide-ghost-row"><span class="guide-row-ico">${s.icon}</span><div class="guide-text">${s.text.replace(/\sid="[^"]*"/g, '')}</div></div>`;
   const ground = document.createElement('i');
   ground.className = 'guide-ghost guide-ghost-ground';
   ground.setAttribute('aria-hidden', 'true');
@@ -200,16 +215,17 @@ function fly(dock, nodes, id, s) {
   // The finished row's words go for good: the fade is held (never snaps back) and the words themselves are then
   // removed, so nothing of the old step can sit over the row that takes its place before the flight has landed.
   const words = ghost.firstElementChild;
+  ground.style.opacity = ghost.style.opacity = s.opacity || '1';
   const gone = () => { words?.remove?.(); };
   const fade = words?.animate ? track(words.animate([{ opacity: 1 }, { opacity: 0 }], { duration: ms('--motion-short'), easing: exit, fill: 'forwards' }), null) : null;
   if (fade) fade.finished.then(gone, () => {}); else gone();
   deadline(gone, ms('--motion-short') + ms('--motion-instant'));
 
   const gx = s.ico.left - s.row.left, gy = s.ico.top - s.row.top;
-  const sx = Math.max(0.05, s.ico.width / Math.max(1, s.row.width)), sy = Math.max(0.05, s.ico.height / Math.max(1, s.row.height));
+  const sx = s.ico.width / Math.max(1, s.row.width), sy = Math.max(0.05, s.ico.height / Math.max(1, s.row.height));
   track(ground.animate([
     { transform: 'translate3d(0, 0, 0) scale(1, 1)' },
-    { transform: `translate3d(${gx}px, ${gy}px, 0) scale(${sx}, ${sy})` },
+    { transform: `translate3d(${gx}px, ${gy}px, 0) scale(${sx}, ${sy})`, opacity: 0 },
   ], { duration: ms('--motion-base'), easing: move, fill: 'forwards' }), null);
 
   // Each node this move proved leaves that dot and lands in its own place of the rail.
@@ -229,31 +245,34 @@ function fly(dock, nodes, id, s) {
     // The dot is there as the words go; it leaves only when the ground has gathered into it.
     track(chip.animate([{ opacity: 0 }, { opacity: 1 }], { duration: ms('--motion-short'), easing: enter, fill: 'forwards' }), null);
     const dx = to.left - s.ico.left, dy = to.top - s.ico.top;
-    // x leads and y catches up: the dot travels along a curve, not a straight line, and settles with a little damping.
-    const anim = chip.animate([
-      { transform: 'translate3d(0, 0, 0)' },
-      { transform: `translate3d(${dx * 0.62}px, ${dy * 0.22}px, 0)`, offset: 0.55 },
-      { transform: `translate3d(${dx}px, ${dy}px, 0)` },
-    ], { duration: ms('--motion-long'), delay: ms('--motion-base') + i * stagger, easing: curve('--motion-spring-selection'), fill: 'both' });
+    // Sample a quadratic arc with smooth acceleration and a small damped overshoot.
+    // Approach from below the rail so we never cross an earlier node.
+    const arc = Array.from({ length: 31 }, (_, k) => {
+      const t = k / 30;
+      const u = t * t * (3 - 2 * t) + 2 * t * t * (1 - t) * Math.sin(Math.PI * t);
+      const bend = 4 * u * (1 - u);
+      const x = dx * u + bend * (dx > 30 ? dx * 0.15 : -8);
+      const y = dy * u + bend * Math.abs(dy) * 0.16;
+      return { transform: `translate3d(${x}px, ${y}px, 0)` };
+    });
+    const anim = chip.animate(arc, { duration: ms('--motion-long'), delay: ms('--motion-short') + i * stagger, fill: 'both' });
     track(anim, null);
     last = anim;
   });
 
-  // The row that waited behind it moves up into the place the finished one left, once the finished row's words are gone.
+  // Let the outgoing text disappear before the new line rises into its place.
   const cur = dock.querySelector('.guide-row.is-current');
   if (cur?.animate) {
-    const a = box(cur);
-    const from2 = s.next || { left: a.left, top: a.top + a.height, width: a.width, height: a.height };
-    cur.animate([
-      { transform: `translate3d(${from2.left - a.left}px, ${from2.top - a.top}px, 0)` },
-      { transform: 'translate3d(0, 0, 0)' },
-    ], { duration: ms('--motion-medium'), delay: ms('--motion-short'), easing: enter, fill: 'backwards' });
-    // The row that now waits behind it appears only when the row above has left the place it shares with it.
-    const next = dock.querySelector('.guide-row.is-next');
-    if (next?.animate) next.animate([{ opacity: 0 }, { opacity: 1 }], { duration: ms('--motion-short'), delay: ms('--motion-short') + ms('--motion-medium'), easing: enter, fill: 'backwards' });
+    track(cur.animate([
+      { opacity: 0, transform: 'translateY(var(--motion-shift-md))' },
+      { opacity: 1, transform: 'translateY(0)' },
+    ], { duration: ms('--motion-base'), delay: ms('--motion-base') + ms('--motion-short'), easing: move, fill: 'backwards' }));
   }
+  const next = dock.querySelector('.guide-row.is-next');
+  if (next?.animate) track(next.animate([{ opacity: 0 }, { opacity: 1 }],
+    { duration: ms('--motion-short'), delay: ms('--motion-medium'), easing: enter, fill: 'backwards' }));
 
-  if (!last) { finish(); paintDots(dock); return; }
+  if (!last) return interrupt(dock);
   let landedOnce = false;
   const land = () => {
     if (gen !== generation || landedOnce) return;
@@ -262,7 +281,7 @@ function fly(dock, nodes, id, s) {
     timers.clear();
     for (const el of live.els) el.remove?.();
     live = { anims: [], els: [] };
-    gate(dock, false);
+    if (id !== 'done') listeners?.abort();
     for (const i of nodes) landed[i] = true;
     flying = [];
     paintDots(dock);
@@ -273,115 +292,64 @@ function fly(dock, nodes, id, s) {
 }
 
 /* ---------- the last node -> a capsule with a check -> the real primary action ---------- */
-// The beats, all from the shared motion tokens (the reference recording: the last node lands, the nodes gather, the
-// check is there, it holds, and only then does the capsule unfold into the real control):
-//   gather   --motion-expressive after the landing, so the rail is read before it moves
-//   capsule  --motion-base       the nodes gather into one place and the short capsule with its check is there
-//   hold     --motion-expressive the check is on the short capsule, alone, long enough to be seen
-//   unfold   --motion-long       the capsule stretches into the real primary action, in step with the bar's own shift:
-//                                a wide bar is a long crossing, and a short beat would read as a jump
-//   let go   --motion-short      the capsule fades and the real control's own words are there
+// All four dots join in place. Only the gap between the circular ends stretches.
 function settle(dock) {
-  const rail = dock?.querySelector?.('.guide-rail');
-  const primary = dock?.querySelector?.('[data-guide-primary]');
-  const dots = rail ? [...rail.querySelectorAll('.guide-dot')] : [];
-  if (!rail || !primary || !dots.length || reduced() || typeof document === 'undefined' || !primary.animate) return;
+  const rail = dock.querySelector('.guide-rail');
+  const primary = dock.querySelector('[data-guide-primary]');
+  if (!rail || !primary || reduced()) return interrupt(dock);
   const gen = generation;
-  const move = curve('--motion-ease-move'), enter = curve('--motion-ease-enter');
-  const beat = ms('--motion-expressive'), gather = ms('--motion-base'), appear = ms('--motion-short'),
-    hold = ms('--motion-expressive'), unfold = ms('--motion-long'), release = ms('--motion-short');
-  const tGather = beat, tCheck = tGather + gather, tUnfold = tCheck + hold;
-
-  // The nodes gather into the place nearest the real action, so the capsule has as little of the bar to cross as this
-  // window allows.
-  const last = box(dots[dots.length - 1]);
-  const H0 = last.height, W0 = H0 * 2;   // the short capsule: two dots wide, one dot high
-  const S = { left: last.left - H0, top: last.top, width: W0, height: H0 };
-  const H1 = box(primary).height;
-  dots.forEach((d, i) => {
-    if (i === dots.length - 1 || !d.animate) return;
-    const r = box(d);
-    track(d.animate([
-      { transform: 'translate3d(0, 0, 0)' },
-      { transform: `translate3d(${last.left - r.left}px, ${last.top - r.top}px, 0)` },
-    ], { duration: gather, delay: tGather, easing: move, fill: 'forwards' }), null);
-  });
-
-  // The capsule: two round ends and the ground between them, so a stretch never squashes the ends. It is drawn where
-  // the nodes gathered and is moved only by a transform, so it never touches the layout under it.
+  const move = curve('--motion-ease-move');
+  const beat = ms('--motion-medium'), gather = ms('--motion-medium');
+  const hold = ms('--motion-expressive'), unfold = ms('--motion-long'), fade = ms('--motion-short');
+  const dots = [...rail.querySelectorAll('.guide-dot')];
+  const first = box(dots[0]), last = box(dots.at(-1));
+  const width = last.left + last.width - first.left, h = first.height;
   const cap = document.createElement('div');
   cap.className = 'guide-ghost guide-capsule';
   cap.setAttribute('aria-hidden', 'true');
-  cap.style.cssText = `left:${S.left}px;top:${S.top}px;width:${S.width}px;height:${S.height}px`;
-  const parts = [
-    { cls: 'cap', rect: { left: 0, top: 0, width: H0, height: H0 } },
-    { cls: 'cap', rect: { left: W0 - H0, top: 0, width: H0, height: H0 } },
-    { cls: 'mid', rect: { left: H0 / 2, top: 0, width: Math.max(1, W0 - H0), height: H0 } },
-  ].map((p) => {
-    const el = document.createElement('i');
-    el.className = `guide-capsule-${p.cls}`;
-    el.style.cssText = `left:${p.rect.left}px;top:${p.rect.top}px;width:${p.rect.width}px;height:${p.rect.height}px`;
-    cap.appendChild(el);
-    return { el, rect: p.rect };
+  cap.style.cssText = `left:${first.left}px;top:${first.top}px;width:${width}px;height:${h}px`;
+  const parts = [0, h / 2, width - h].map((x, i) => {
+    const part = document.createElement('i');
+    part.className = 'guide-capsule-' + (i === 1 ? 'mid' : 'cap');
+    const w = i === 1 ? width - h : h;
+    part.style.cssText = `left:${x}px;top:0;width:${w}px;height:${h}px`;
+    cap.appendChild(part);
+    return { part, x, w };
   });
-  const cs = parseFloat(tok('--size-icon-sm')) || 20;
   const check = document.createElement('span');
   check.className = 'guide-capsule-check';
   check.innerHTML = icon('check');
-  check.style.cssText = `left:${(W0 - cs) / 2}px;top:${(H0 - cs) / 2}px;width:${cs}px;height:${cs}px`;
+  check.style.cssText = 'inset:0';
   cap.appendChild(check);
   document.body.appendChild(cap);
   live.els.push(cap);
-  // It comes in as the nodes arrive, so the gathering reads as one motion.
-  track(cap.animate([{ opacity: 0 }, { opacity: 1 }], { duration: appear, delay: tCheck - appear, easing: enter, fill: 'both' }), null);
+  track(cap.animate([{ opacity: 0 }, { opacity: 1 }], { duration: gather, delay: beat, easing: move, fill: 'both' }));
+  track(parts[1].part.animate([{ transform: 'scaleY(.08)' }, { transform: 'scaleY(1)' }],
+    { duration: gather, delay: beat, easing: move, fill: 'backwards' }));
+  parts[1].part.style.transformOrigin = '0 50%';
+  track(check.animate([{ opacity: 0, transform: 'scale(.7)' }, { opacity: 1, transform: 'scale(1)' }],
+    { duration: fade, delay: beat + gather, easing: move, fill: 'backwards' }));
 
-  // The unfold is measured when it starts: the rail is spent by then, so the capsule aims at the place the real
-  // control has after the bar has shifted, and the two arrive together.
-  const stretch = () => {
+  deadline(() => {
     if (gen !== generation) return;
+    rail.remove();
     spent = true;
-    const movers = [dock.querySelector('.guide-row.is-current'), dock.querySelector('.guide-actions')].filter(Boolean);
-    const before = movers.map((el) => [el, box(el)]);
-    rail.remove?.();
-    const F = box(primary);
-    const ends = [
-      { left: F.left - S.left, top: F.top - S.top, width: H1, height: H1 },
-      { left: F.left - S.left + F.width - H1, top: F.top - S.top, width: H1, height: H1 },
-      { left: F.left - S.left + H1 / 2, top: F.top - S.top, width: Math.max(1, F.width - H1), height: H1 },
-    ];
-    const to = (from, end) => `translate3d(${end.left - from.left}px, ${end.top - from.top}px, 0) scale(${Math.max(0.05, end.width / Math.max(1, from.width))}, ${Math.max(0.05, end.height / Math.max(1, from.height))})`;
-    for (const [i, p] of parts.entries()) {
-      track(p.el.animate([{ transform: 'translate3d(0, 0, 0) scale(1, 1)' }, { transform: to(p.rect, ends[i]) }],
-        { duration: unfold, easing: move, fill: 'forwards' }), null);
-    }
-    // The check rides the capsule and lets go of it as the real control's own words take over.
-    const cx = (F.left + F.width / 2) - (S.left + W0 / 2), cy = (F.top + F.height / 2) - (S.top + H0 / 2);
-    const checkAnim = track(check.animate([
-      { transform: 'translate3d(0, 0, 0)', opacity: 1 },
-      { transform: `translate3d(${cx}px, ${cy}px, 0)`, opacity: 1, offset: 0.55 },
-      { transform: `translate3d(${cx}px, ${cy}px, 0)`, opacity: 0 },
-    ], { duration: unfold, easing: move, fill: 'forwards' }), null);
-    // The bar glides into the place the rail leaves, in step with the capsule: the row never covers the actions
-    // (css/guide.css keeps the real controls above it) and nothing of it takes a click.
-    for (const [el, b] of before) {
-      const a = box(el);
-      const dx = b.left - a.left, dy = b.top - a.top;
-      if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5 || !el.animate) continue;
-      track(el.animate([{ transform: `translate3d(${dx}px, ${dy}px, 0)` }, { transform: 'translate3d(0, 0, 0)' }],
-        { duration: unfold, easing: move }), null);
-    }
-    // The capsule lets go: the button was there, and clickable, all along, and its own words are there again.
-    const fade = track(cap.animate([{ opacity: 1 }, { opacity: 0 }], { duration: release, delay: unfold, easing: enter, fill: 'forwards' }), null);
-    let doneOnce = false;
-    const done = () => {
-      if (gen !== generation || doneOnce) return;
-      doneOnce = true;
-      cap.remove?.();
-      live.els = live.els.filter((el) => el !== cap);
-      live.anims = [];
-    };
-    (fade || checkAnim)?.finished?.then?.(done, () => {});
-    deadline(done, unfold + release + ms('--motion-expressive'));
-  };
-  deadline(stretch, tUnfold);
+    const target = box(primary);
+    const dx = target.left - first.left, dy = target.top - first.top, H = target.height;
+    parts.forEach(({ part, x, w }, i) => {
+      const left = [0, H / 2, target.width - H][i];
+      const scale = (i === 1 ? target.width - H : H) / w;
+      part.style.transformOrigin = '0 0';
+      track(part.animate([{ transform: 'none' },
+        { transform: `translate(${dx + left - x}px, ${dy}px) scale(${scale}, ${H / h})` }],
+      { duration: unfold, easing: move, fill: 'forwards' }));
+    });
+    track(check.animate([{ opacity: 1 }, { opacity: 0 }], { duration: fade, easing: move, fill: 'forwards' }));
+    const release = { duration: fade, delay: unfold - fade, easing: move, fill: 'forwards' };
+    track(primary.animate([{ opacity: 0 }, { opacity: 1 }], release));
+    const end = track(cap.animate([{ opacity: 1 }, { opacity: 0 }], release));
+    const done = () => { if (gen === generation) interrupt(dock); };
+    end.finished.then(done, () => {});
+    deadline(done, unfold + fade);
+  }, beat + gather + hold);
 }

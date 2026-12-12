@@ -464,3 +464,34 @@ test('a replayed guide claims nothing, whatever it walks', async () => {
     assert.equal(body.children.length, 0);
   });
 });
+
+test('prepare and progress have distinct icons, and the arc accelerates and settles', async () => {
+  assert.notEqual(mod.iconOf('prepare'), mod.iconOf('progress'));
+  await withBrowser(false, async ({ body }) => {
+    mod.reset();
+    const d = dock();
+    mod.advance(d, 'find');
+    mod.capture(d);
+    mod.advance(d, 'prepare');
+    const chip = body.children.find(el => el.classList.contains('guide-dot'));
+    const path = chip.anims.at(-1).keyframes.map(k => k.transform.match(/-?[\d.]+(?=px)/g).map(Number));
+    const step = i => Math.hypot(...path[i].map((n, a) => n - path[i - 1][a]));
+    const middle = Math.floor(path.length / 2);
+    assert.ok(step(1) < step(middle) && step(path.length - 1) < step(middle));
+    mod.interrupt(d);
+    assert.equal(mod.progress().landed, 1);
+    assert.ok(body.children.every(el => el.removed));
+  });
+});
+
+test('reduced motion exposes the real action without a rail covering it', async () => {
+  await withBrowser(true, async ({ body }) => {
+    mod.reset();
+    const d = dock();
+    mod.advance(d, 'chat');
+    mod.capture(d);
+    mod.advance(d, 'done');
+    assert.ok(d.querySelector('.guide-rail').removed);
+    assert.equal(body.children.length, 0);
+  });
+});
