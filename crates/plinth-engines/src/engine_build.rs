@@ -134,10 +134,33 @@ pub fn imported_from(dir: &Path) -> Option<PathBuf> {
     j.imported_from
 }
 
-/// Whether two spellings name one folder (a short 8.3 path and the long one, a junction and its target, another case).
+/// The identity of the directory `path` names (volume and file number), read from the directory itself. `None` when it
+/// cannot be opened, cannot be read, or is not a directory: then nothing is claimed about it.
+fn dir_identity(path: &Path) -> Option<plinth_runtime::filelock::FileIdentity> {
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(windows)]
+    {
+        // a directory can only be opened with this flag; without it the open fails and the answer is "not known"
+        use std::os::windows::fs::OpenOptionsExt;
+        open.custom_flags(0x0200_0000); // FILE_FLAG_BACKUP_SEMANTICS
+    }
+    let file = open.open(path).ok()?;
+    if !file.metadata().ok()?.is_dir() {
+        return None;
+    }
+    plinth_runtime::filelock::file_identity(&file)
+}
+
+/// Whether two paths name one directory on disk: the same volume and file number, read from the directories
+/// themselves. A spelling that differs (a `..` step, a short 8.3 path, a junction and its target, another case where
+/// the file system does not tell cases apart) is the same directory; two directories that differ only in case on a file
+/// system that does tell cases apart are two directories. When either identity cannot be read, nothing is claimed.
 fn same_dir(a: &Path, b: &Path) -> bool {
-    let full = |p: &Path| std::fs::canonicalize(p).map(|c| c.to_string_lossy().to_ascii_lowercase()).unwrap_or_else(|_| p.to_string_lossy().to_ascii_lowercase());
-    full(a) == full(b)
+    match (dir_identity(a), dir_identity(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
 }
 
 /// Whether two paths are the same file on disk (volume and file number), not two files of the same name and content.
@@ -148,15 +171,40 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// The regular files below `dir`, by their path relative to it (`/`). `None` when a folder cannot be read or holds
-/// something that is neither a file nor a folder: without a complete list nothing is compared.
+/// Whether this entry is a link of any kind (a symbolic link, or a Windows reparse point such as a junction): the walk
+/// does not follow one, and a folder that holds one is not evidence.
+fn is_link(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return true; // FILE_ATTRIBUTE_REPARSE_POINT
+        }
+    }
+    false
+}
+
+/// The regular files below `dir`, by their path relative to it (`/`). `None` when anything is in the way of a complete
+/// list: a folder that cannot be read, an entry whose kind cannot be read, an entry that is neither a file nor a
+/// folder, or a link of any kind below the folder (following one could walk out of the folder or never end). Without a
+/// complete list nothing is compared. The folder itself may be reached through a link - its identity is what says which
+/// folder this is.
 fn files_below(dir: &Path, skip: &dyn Fn(&str) -> bool) -> Option<BTreeMap<String, PathBuf>> {
     let mut out = BTreeMap::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
-        for e in std::fs::read_dir(&d).ok()?.flatten() {
+        // a folder that cannot be listed is not an empty folder
+        for e in std::fs::read_dir(&d).ok()? {
+            let e = e.ok()?;
             let p = e.path();
-            let meta = std::fs::metadata(&p).ok()?;
+            // the entry's own kind, never the kind of what a link points at
+            let meta = std::fs::symlink_metadata(&p).ok()?;
+            if is_link(&meta) {
+                return None;
+            }
             if meta.is_dir() {
                 stack.push(p);
                 continue;
@@ -810,6 +858,81 @@ mod tests {
         let i = ordinary();
         std::fs::remove_file(i.build.root.join(ENGINE_JSON)).unwrap();
         assert_eq!(imported_from(&i.build.root), None);
+    }
+
+    /// Two real directories whose names differ only in case, holding the very same files (hardlinked from the build's
+    /// source): the same file identities, another directory. A comparison of the spellings would call them one folder.
+    #[cfg(unix)]
+    #[test]
+    fn two_directories_that_differ_only_in_case_are_not_one_folder() {
+        let i = ordinary();
+        let name = i.source.file_name().unwrap().to_string_lossy().to_string();
+        let other = i.source.parent().unwrap().join(name.to_uppercase());
+        for (rel, _) in source_files() {
+            let p = other.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::hard_link(i.source.join(rel), &p).unwrap();
+        }
+        assert!(other.is_dir() && other != i.source, "two directories exist on this file system");
+        assert!(!same_dir(&i.source, &other), "their identities differ, whatever their names have in common");
+        assert!(
+            !source_still_is(&i.build, &other, &other.join("bin/basalt.exe")),
+            "a second directory that holds the build's own files is not the folder the build was imported from"
+        );
+        // and the folder it was imported from is still the source
+        assert!(source_still_is(&i.build, &i.source, &i.exe));
+    }
+
+    /// A link below the folder is not followed: the walk must not leave the folder and must not go round for ever, and a
+    /// folder that holds one is not evidence.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_holds_a_link_is_not_evidence() {
+        let i = ordinary();
+        // a link that points back at the folder itself: a walk that followed it would never end
+        std::os::unix::fs::symlink(&i.source, i.source.join("serve").join("loop")).unwrap();
+        assert!(files_below(&i.source, &|_| false).is_none(), "a folder with a link in it has no complete list of files");
+        assert!(!source_still_is(&i.build, &i.source, &i.exe), "so it is not evidence that the folder is unchanged");
+
+        // and a link to a file outside the folder: it must not be read as a file of the folder
+        let i = ordinary();
+        let outside = i.source.parent().unwrap().join("a-file-outside.txt");
+        std::fs::write(&outside, b"outside").unwrap();
+        std::fs::remove_file(i.source.join("LICENSE")).unwrap();
+        std::os::unix::fs::symlink(&outside, i.source.join("LICENSE")).unwrap();
+        assert!(files_below(&i.source, &|_| false).is_none());
+        assert!(!source_still_is(&i.build, &i.source, &i.exe));
+    }
+
+    /// The folder itself may be reached through a link: its identity is what says which folder it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_reached_through_a_link_is_still_that_folder() {
+        let i = ordinary();
+        let alias = i.source.parent().unwrap().join("an-alias-of-the-folder");
+        std::os::unix::fs::symlink(&i.source, &alias).unwrap();
+        assert!(same_dir(&i.source, &alias), "a link to a folder is that folder");
+        assert!(source_still_is(&i.build, &alias, &alias.join("bin/basalt.exe")), "the source may be named through a link");
+    }
+
+    /// The ordinary case, once more: the folder the build was imported from, unchanged, is the source.
+    #[test]
+    fn the_folder_the_build_was_imported_from_is_the_source() {
+        let i = ordinary();
+        assert!(same_dir(&i.source, &i.source));
+        assert!(same_file(&i.build.server_exe, &i.exe));
+        assert!(files_are_the_same(&i.build.root, &i.source));
+        assert!(source_still_is(&i.build, &i.source, &i.exe));
+    }
+
+    /// A folder that cannot be opened, or is not a directory, is not the source.
+    #[test]
+    fn a_folder_that_cannot_be_read_is_not_the_source() {
+        let i = ordinary();
+        assert!(!same_dir(&i.source, &i.source.join("bin/basalt.exe")), "a file is not a directory");
+        assert!(!same_dir(&i.source, &i.source.join("nothing-here")), "a folder that is not there has no identity");
+        let gone = i.source.parent().unwrap().join("gone");
+        assert!(!source_still_is(&i.build, &gone, &gone.join("bin/basalt.exe")), "a folder that is not there is not the source");
     }
 
 }
