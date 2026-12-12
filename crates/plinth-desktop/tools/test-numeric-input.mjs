@@ -116,8 +116,7 @@ const fakeEl = () => ({
   querySelector: () => null, querySelectorAll: () => [], closest: () => null, contains: () => false,
   focus() {}, select() {}, matches: () => false, showPopover() {}, hidePopover() {},
 });
-const boxes = [];
-const view = {
+const makeView = (boxes) => ({
   _html: '', renders: 0,
   get innerHTML() { return this._html; },
   set innerHTML(v) { this._html = v; this.renders += 1; },
@@ -125,14 +124,18 @@ const view = {
   querySelectorAll: (s) => (s === 'input[data-draft]' ? boxes.filter((b) => b.dataset.draft !== undefined) : []),
   contains: (n) => boxes.includes(n),
   closest: () => null,
-};
+});
+const boxes = [];
+const view = makeView(boxes);
+const paramsBoxes = [];
+const paramsView = makeView(paramsBoxes);
 const main = { scrollTop: 0 };
 const toasts = fakeEl();
 globalThis.document = {
   documentElement: { lang: 'en', style: { setProperty() {} } },
   hidden: false, activeElement: null,
   addEventListener: (type, fn) => { listeners.set(type, [...(listeners.get(type) || []), fn]); },
-  querySelector: (s) => (s === '[data-view=tuning]' ? view : s === '#main' ? main : s === '#toasts' ? toasts : null),
+  querySelector: (s) => (s === '[data-view=tuning]' ? view : s === '[data-view=params]' ? paramsView : s === '#main' ? main : s === '#toasts' ? toasts : null),
   querySelectorAll: () => [],
   createElement: () => fakeEl(),
   body: fakeEl(),
@@ -140,8 +143,14 @@ globalThis.document = {
 };
 globalThis.location = { hash: '#/prepare/config' };
 
+const REPO = 'o/r';
+const FILE = 'm.gguf';
 const hubCalls = [];
 const calls = [];
+const writes = [];
+const launchFile = { schemaVersion: 1, model: `${REPO}/main/${FILE}`, engine: 'polystrata', preset: 'balanced', context: 8192, alias: null, embedding: false, extra_args: [], tuning: {} };
+const catalog = ['context', 'preset', 'gpu_layers', 'alias', 'embedding', 'tuning.cache_type', 'tuning.threads', 'tuning.batch', 'tuning.parallel', 'tuning.conversation_cache_mib', 'tuning.vram_reserve_mib', 'tuning.drafting', 'tuning.devices', 'extra_args']
+  .map((key) => ({ key, group: 'basics', label: `params.field.${key.replace('tuning.', '')}`, description: `params.field.${key.replace('tuning.', '')}.why`, supported: true, unit: 'none' }));
 let settings = { presets: {} };
 let fitAnswers = 0;
 globalThis.window.__TAURI__ = {
@@ -159,6 +168,9 @@ globalThis.window.__TAURI__ = {
         if (req.path === '/models') return ok({ data: [] });
         if (req.path === '/models/settings') return ok({ settings: { profiles: [], default_profile: '' }, model: {} });
         if (req.path === '/models/fit') { fitAnswers += 1; return ok({ report: { fits: true, need_vram_bytes: 6e9, need_ram_bytes: 8e9, extras: [], gpus: { memory_known: true, total_mib: 12288, single: false, requested_cards: 1, effective_names: ['GPU'] } } }); }
+        if (req.path === '/models/params' && req.method === 'GET') return ok({ exists: true, file: { ...launchFile }, fingerprint: 'fp-1', path: 'C:/tmp/params/m.gguf.launch.json' });
+        if (req.path === '/models/params' && req.method === 'POST') { writes.push(req.body); return ok({ file: req.body.file, fingerprint: 'fp-2', path: 'C:/tmp/params/m.gguf.launch.json' }); }
+        if (req.path === '/params/catalog') return ok({ params: catalog, owned_flags: [] });
         return ok({});
       }
       return {};
@@ -177,10 +189,9 @@ const fileUrl = (n) => new URL(`file:///${path.join(dir, n).replace(/\\/g, '/')}
 const store = await import(fileUrl('store.js'));
 const hub = await import(fileUrl('hub.js'));
 const tuning = await import(fileUrl(path.join('screens', 'tuning.js')));
+const params = await import(fileUrl(path.join('screens', 'params.js')));
 const { S } = store;
 
-const REPO = 'o/r';
-const FILE = 'm.gguf';
 const KEY = 'conversation_cache_mib';
 
 const box = (value = '', key = KEY) => ({
@@ -224,9 +235,37 @@ async function setup(engine = 'polystrata') {
   return counts();
 }
 
+const pbox = (id, key, value = '', type = 'number') => ({
+  id, tagName: 'INPUT', type, inputMode: type === 'text' && key && key !== 'extra_args' ? 'numeric' : undefined,
+  dataset: key ? { p: key } : {}, value, closest: (s) => (s === '[data-view=params]' ? paramsView : null),
+});
+
+async function setupParams() {
+  timers.length = 0;
+  paramsBoxes.length = 0;
+  hubCalls.length = 0;
+  calls.length = 0;
+  writes.length = 0;
+  paramsView.renders = 0;
+  globalThis.location.hash = `#/models/params/${encodeURIComponent(`${REPO}/main/${FILE}`)}`;
+  S.library = [{ id: `${REPO}@main`, repo: REPO, revision: 'main', files: [{ id: `${REPO}/main/${FILE}`, name: FILE, kind: 'model' }] }];
+  S.current = { repo: REPO, file: FILE, engine: 'polystrata', revision: 'main' };
+  S.settings = { presets: {} };
+  S.instance = { state: 'stopped' };
+  S.cards.set(REPO, { repo: REPO, name: 'R', moe: false, engines: ['polystrata'], recommended: 0, files: [{ name: FILE, size_gb: 4, quant: 'q4', verdict: { ctx: 8192, gpu_layers: 99, cpu_moe: false } }] });
+  hub.H.meta.clear(); hub.H.models.clear(); hub.H.ready = false; hub.H.loading = false; hub.H.error = null; hub.H.fits.clear(); hub.H.fitBusy.clear();
+  await params.render();
+  await flush();
+  paramsView.renders = 0;
+  hubCalls.length = 0;
+  calls.length = 0;
+  writes.length = 0;
+  hub.H.fits.clear(); hub.H.fitBusy.clear();
+}
+
 /** What a person does: type `text` into the box, one keystroke at a time. */
-function type(b, text) {
-  for (const ch of String(text)) { b.value += ch; tuning.onInput({ target: b }); }
+function type(b, text, screen = tuning) {
+  for (const ch of String(text)) { b.value += ch; screen.onInput({ target: b }); }
 }
 
 test('typing 1024 redraws nothing, asks the engine nothing and writes nothing', async () => {
@@ -372,4 +411,56 @@ test('a redraw that is due while a pointer is down waits for the click', async (
   fire(listeners, 'pointerup', {});
   await flush();
   assert.equal(fits().length, 1, 'and it runs once the click has been delivered');
+});
+
+test('text typed back to what it was leaves no draft behind, so the slider still previews', async () => {
+  await setup();
+  const b = box('');
+  boxes.push(b);
+  type(b, '8');
+  assert.equal(b.dataset.draft, `${REPO}|${FILE}`);
+  b.value = ''; // typed back: the browser fires no `change` when the box is left
+  tuning.onInput({ target: b });
+  fire(listeners, 'focusout', { target: b });
+  await flush();
+  assert.equal(b.dataset.draft, undefined, 'the draft is gone');
+  assert.equal(fits().length, 0, 'and nothing was asked, because nothing changed');
+  assert.equal(view.renders, 0, 'and the page was not redrawn');
+  const slider = { id: 'p-ctx', tagName: 'INPUT', type: 'range', dataset: { p: 'ctx' }, value: '9216', closest: () => view };
+  tuning.onInput({ target: slider });
+  await flush();
+  assert.ok(view.renders > 0, 'the slider redraws the page again');
+});
+
+test('a box left after a change commits once, not twice', async () => {
+  await setup();
+  const b = box('');
+  boxes.push(b);
+  type(b, '1024');
+  tuning.onChange({ target: b });
+  fire(listeners, 'focusout', { target: b });
+  await flush();
+  assert.equal(fits().length, 1, `one commit for one value, got ${fits().length}`);
+});
+
+test('a new conflict between a number box and the extra arguments is shown, not silently refused', async () => {
+  await setupParams();
+  const args = pbox('p-extra_args', 'extra_args', '-t 8', 'text');
+  const threads = pbox('p-threads', 'threads', '');
+  paramsBoxes.push(args, threads);
+  params.onInput({ target: args });
+  params.onChange({ target: args });
+  await flush();
+  type(threads, '4', params);
+  assert.equal(paramsView.querySelectorAll('input[data-draft]').length, 1, 'the number is still a draft when the action runs');
+  const btn = { dataset: {}, classList: { add() {}, remove() {} }, addEventListener() {} };
+  await params.actions['params-save-start'](btn).catch(() => { /* the toast host is a stand-in */ });
+  await flush();
+  assert.equal(writes.length, 0, 'nothing was written');
+  assert.equal(calls.filter(([c]) => c === 'instance_start').length, 0, 'and nothing was started');
+  assert.ok(paramsView._html.includes('id="params-raw-conflict"'), 'the conflict and its own controls are on the page');
+  assert.ok(paramsView._html.includes('data-action="params-raw-drop"') && paramsView._html.includes('data-action="params-raw-use"'), 'with the two ways out');
+  assert.ok(paramsView._html.includes('value="4"'), 'what was typed is still in the box');
+  assert.ok(paramsView._html.includes('-t 8'), 'and so are the extra arguments');
+  assert.equal(paramsView.querySelectorAll('input[data-draft]').length, 0, 'the draft committed once');
 });

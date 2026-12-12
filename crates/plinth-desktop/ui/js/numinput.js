@@ -57,6 +57,16 @@ export function markDraft(el, token) {
   if (el) el.dataset[DRAFT] = String(token ?? '');
 }
 
+/**
+ * Calls `fn(box)` whenever a typed number box loses its focus. The browser's own `change` does not fire when the text
+ * was typed back to what it was, so without this a draft would stay behind and the page would keep refusing to redraw
+ * for it (a slider moved afterwards would change nothing on screen).
+ */
+export function watchFocusOut(fn, target = document) {
+  if (!target) return;
+  target.addEventListener('focusout', (e) => { if (isTypedNumber(e.target)) fn(e.target); }, true);
+}
+
 /** True when this box holds a draft that belongs to the model named by `token`. */
 export function isDraft(el, token) {
   return !!el && el.dataset?.[DRAFT] !== undefined && el.dataset[DRAFT] === String(token ?? '');

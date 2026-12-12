@@ -2,7 +2,7 @@
 import { $, esc, ico, toast, bad, go, gb, hint, applyVars, copyButton, errorBlock, confirmDialog, ENGINE_NAME } from '../util.js';
 import { CTX_MIN, CTX_STEP, ctxMax, ctxClamp, ctxCommit } from '../ctxlen.js';
 import { parseExtraArgs, formatExtraArgs } from '../extraargs.js';
-import { isTypedNumber, parseDraft, sameValue, markDraft, isDraft, clearDraft, hasDraft, watchPointer, afterPress } from '../numinput.js';
+import { isTypedNumber, parseDraft, sameValue, markDraft, isDraft, clearDraft, hasDraft, watchPointer, watchFocusOut, afterPress } from '../numinput.js';
 import { imeKeystroke } from '../compose.js';
 import { S, cardOf, fileOf, setCurrent, instanceBusy, notify } from '../store.js';
 import { H, fitText, rawDetails, PRESET_NAME, ENGINE_LABEL, idOf, fitNow, extraRows, ensureModels, ensureMeta, saveProfile, deleteProfile, setDefaultProfile, profileText, profileNameProblem } from '../hub.js';
@@ -125,6 +125,9 @@ const locked = () => instanceBusy();
 /** The model a draft belongs to: a draft of one model is never committed into another's values. */
 const modelToken = () => `${S.current?.repo}|${S.current?.file}`;
 watchPointer();
+// A box that is left commits, whatever the browser's `change` says: text typed back to what it was fires no `change`,
+// and the draft would then stay and keep the page from redrawing.
+watchFocusOut((box) => { if (el()?.contains(box) && commitNumbers().changed) refresh(); });
 
 /* ---------- saved launch profiles ---------- */
 // A profile is a named set of launch options kept in the model's own folder (plinth.model.json): engine, preset, context
@@ -279,10 +282,11 @@ function commitNumbers() {
     const r = parseDraft(box.value, k);
     clearDraft(box);
     if (!r.ok) { box.value = String(T.vals[k] ?? ''); continue; }
+    // a value that did not change is not written again: leaving a box must not turn a clean page into an unsaved one
     const before = T.vals[k];
-    T.vals[k] = r.value;
-    if (box.value !== String(r.value)) box.value = String(r.value);
-    if (!sameValue(before, r.value)) changed = true;
+    if (!sameValue(before, r.value)) { T.vals[k] = r.value; changed = true; }
+    const shown = String(T.vals[k] ?? '');
+    if (box.value !== shown) box.value = shown;
   }
   syncPending();
   return { changed, dropped };

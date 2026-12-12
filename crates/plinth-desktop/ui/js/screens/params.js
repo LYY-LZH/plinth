@@ -5,7 +5,7 @@
 import { $, esc, ico, toast, bad, go, gb, hint, applyVars, copyButton, errorBlock, confirmDialog, ENGINE_NAME } from '../util.js';
 import { CTX_MIN, CTX_STEP, ctxMax, ctxClamp, ctxCommit } from '../ctxlen.js';
 import { parseExtraArgs, formatExtraArgs } from '../extraargs.js';
-import { isTypedNumber, parseDraft, sameValue, markDraft, isDraft, clearDraft, hasDraft, watchPointer, afterPress } from '../numinput.js';
+import { isTypedNumber, parseDraft, sameValue, markDraft, isDraft, clearDraft, hasDraft, watchPointer, watchFocusOut, afterPress } from '../numinput.js';
 import { imeKeystroke } from '../compose.js';
 import { S, cardOf, card, loadLibrary } from '../store.js';
 import { H, ask, fitNow, fitText, rawDetails, extraRows, ensureModels, ensureMeta, settingsOf, saveProfile, profileNameProblem, PRESET_NAME } from '../hub.js';
@@ -53,6 +53,9 @@ const dirty = () => snapshot() !== T.saved || hasDraft(el());
 /** The model a draft belongs to: a draft of one model is never committed into another's file. */
 const modelToken = () => T.id;
 watchPointer();
+// A box that is left commits, whatever the browser's `change` says: text typed back to what it was fires no `change`,
+// and the draft would then stay and keep the page from redrawing.
+watchFocusOut((box) => { if (el()?.contains(box) && commitNumbers().changed) refresh(); });
 // The model the engine is holding right now (running, starting or stopping), or null. `liveState` is the guard that
 // keeps the bar and the start action from offering a second start for a model that already has one.
 function instOf() {
@@ -324,8 +327,10 @@ function fileProblem(e) {
 async function recover(replace, button) {
   const problem = T.problem, model = T.id;
   if (T.busy || T.reading || !problem?.recoverable || !problem.fingerprint) return;
-  if (replace && (!(dirty() || T.file_) || !extraOk(button) || rawConflicts().length)) return;
   commitNumbers(); stopRefresh();
+  if (replace && !(dirty() || T.file_)) return;
+  if (replace && !extraOk(button)) return;
+  if (replace && rawConflicts().length) return refuse(button);
   const file = replace ? toFile() : null;
   const title = replace ? t('params.backup_replace') : t('params.backup_reset');
   const ok = await confirmDialog({ title, ok: title, danger: true,
@@ -779,11 +784,11 @@ function commitNumbers() {
     const r = parseDraft(box.value, k);
     clearDraft(box);
     if (!r.ok) { box.value = String(T.vals[k] ?? ''); continue; }
+    // a value that did not change is not written again, and does not count as a control the person moved
     const before = T.vals[k];
-    T.vals[k] = r.value;
-    if (k) T.touched.add(k);
-    if (box.value !== String(r.value)) box.value = String(r.value);
-    if (!sameValue(before, r.value)) changed = true;
+    if (!sameValue(before, r.value)) { T.vals[k] = r.value; if (k) T.touched.add(k); changed = true; }
+    const shown = String(T.vals[k] ?? '');
+    if (box.value !== shown) box.value = shown;
   }
   syncPending();
   return { changed, dropped };
@@ -824,6 +829,20 @@ function onExtra(box, commit = false) {
   if (commit) box.value = box.value.trim() ? box.value : formatExtraArgs(r.args);
   refresh();
 }
+/**
+ * A save, a start or a profile that finds an open conflict stops and says so on the page: the conflict's own controls
+ * are drawn, what the person typed stays in the boxes, and nothing is written or started until it is resolved.
+ */
+async function refuse(b) {
+  const typed = el()?.querySelector('#p-extra_args')?.value ?? null;
+  await render();
+  const box = el()?.querySelector('#p-extra_args');
+  if (box && typed != null && !parseExtraArgs(typed).error) box.value = typed;
+  const n = el()?.querySelector('#params-raw-conflict') || el()?.querySelector('#params-problem') || el()?.querySelector('#params-conflict');
+  if (n) { n.scrollIntoView?.({ block: 'center' }); n.focus?.(); }
+  if (b) bad(b);
+}
+
 function extraOk(btn) {
   const box = $('#p-extra_args');
   if (!box) return true;
@@ -840,13 +859,16 @@ function extraOk(btn) {
 export const actions = {
   async 'params-save'(b) {
     commitNumbers(); stopRefresh();
-    if (!extraOk(b) || rawConflicts().length || T.conflict || T.problem) return;
+    if (!extraOk(b)) return;
+    if (rawConflicts().length || T.conflict || T.problem) return refuse(b);
     const ok = await save();
     if (ok) { T.err = ''; render(); } else if (T.conflict) render(); else { bad(b); render(); }
   },
   async 'params-save-start'(b) {
     commitNumbers(); stopRefresh();
-    if (!extraOk(b) || rawConflicts().length || T.conflict || T.problem) return;
+    if (!extraOk(b)) return;
+    // an open conflict is never a silent stop: the page shows its own controls and nothing is started
+    if (rawConflicts().length || T.conflict || T.problem) return refuse(b);
     // Never a start while the engine holds a model: this one's own would be a second start, another model's would stop
     // it first (there is no silent switch from a parameter page).
     if (liveState()) { const i = instOf(); T.err = t('params.start_over_running', { port: Number(i?.port) || 0 }); bad(b); return render(); }
@@ -857,7 +879,7 @@ export const actions = {
   },
   async 'params-save-profile'(b) {
     commitNumbers(); stopRefresh();
-    if (rawConflicts().length || T.conflict || T.problem) return;
+    if (rawConflicts().length || T.conflict || T.problem) return refuse(b);
     const name = ($('#params-prof-name')?.value || '').trim();
     // The name is checked against the profiles the model has *on disk*, read fresh: a cached (or never read) list let a
     // new profile take an existing one's name and overwrite it. A list that cannot be read is not an empty list — then
@@ -929,7 +951,8 @@ export const actions = {
   },
   async 'params-force-save'(b) {
     commitNumbers(); stopRefresh();
-    if (!extraOk(b) || rawConflicts().length) return;
+    if (!extraOk(b)) return;
+    if (rawConflicts().length) return refuse(b);
     if (!T.conflict) return;
     const expected = T.conflict.disk?.fingerprint || null;
     T.conflict = null;

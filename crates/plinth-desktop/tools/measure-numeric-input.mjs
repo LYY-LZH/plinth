@@ -188,7 +188,9 @@ window.__ready = true;
 /* ---------- a static server for the real ui/ ---------- */
 const MIME = { '.js': 'text/javascript', '.json': 'application/json', '.css': 'text/css', '.svg': 'image/svg+xml', '.html': 'text/html', '.woff2': 'font/woff2' };
 const server = createServer((rq, rs) => {
-  const url = decodeURIComponent(rq.url.split('?')[0]);
+  let url;
+  try { url = decodeURIComponent(rq.url.split('?')[0]); }
+  catch { rs.writeHead(400, { 'content-type': 'text/plain' }); rs.end('bad request'); return; }
   if (url === '/__harness.html') { rs.writeHead(200, { 'content-type': 'text/html' }); rs.end(harness()); return; }
   const file = path.join(ui, url);
   if (!file.startsWith(ui) || !existsSync(file)) { rs.writeHead(404); rs.end('not found'); return; }
@@ -209,8 +211,9 @@ for (let i = 0; i < 100 && !port; i++) {
   if (!port) await sleep(100);
 }
 if (!port) { proc.kill(); throw new Error('the browser did not open its debugging port'); }
+await sleep(300); // the first page target is not always listed the moment the port answers
 let target = null;
-for (let i = 0; i < 50 && !target; i++) {
+for (let i = 0; i < 150 && !target; i++) {
   try { target = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((t) => t.type === 'page'); } catch { /* not yet */ }
   if (!target) await sleep(100);
 }
@@ -246,6 +249,14 @@ const key = async (ch) => {
   await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ch, code: `Digit${ch}`, windowsVirtualKeyCode: code, nativeVirtualKeyCode: code });
 };
 const typeText = async (text, gapMs) => { for (const ch of text) { await key(ch); await sleep(gapMs); } };
+/** A pristine page for every run: the screens keep their values between renders, so a run must not inherit the last one. */
+const fresh = async () => {
+  await evalJs('window.__ready = false').catch(() => {});
+  await send('Page.navigate', { url: `${base}/__harness.html` });
+  for (let i = 0; i < 150; i++) { if (await evalJs('window.__ready === true').catch(() => false)) break; await sleep(100); }
+  if (!(await evalJs('window.__ready === true'))) throw new Error('the harness page did not start again');
+};
+
 const focusField = async () => {
   const ok = await evalJs(`(() => { const v = document.querySelector('[data-view]:not([hidden])'); const f = v.querySelector('#p-${KEY}'); if (!f) return false; for (let d = f.closest('details'); d; d = d.parentElement?.closest('details')) d.open = true; f.focus(); f.select(); return document.activeElement === f; })()`);
   if (!ok) { await dump(); throw new Error('the field is not on the page'); }
@@ -267,6 +278,19 @@ const clickAway = async () => {
 };
 const snap = () => evalJs('window.__snap()');
 const field = () => evalJs('window.__field()');
+/** Focus any box of the open view by its id (opening the fold it sits in, the way a person who opened it sees it). */
+const focusBox = async (id) => {
+  const ok = await evalJs(`(() => { const v = document.querySelector('[data-view]:not([hidden])'); const f = v.querySelector('#' + ${JSON.stringify(id)}); if (!f) return false; for (let d = f.closest('details'); d; d = d.parentElement?.closest('details')) d.open = true; f.focus(); f.select(); return document.activeElement === f; })()`);
+  if (!ok) { await dump(); throw new Error('no box ' + id); }
+};
+const press = async (name, code, text) => {
+  await send('Input.dispatchKeyEvent', { type: 'keyDown', key: name, code, windowsVirtualKeyCode: code === 'Tab' ? 9 : code === 'Backspace' ? 8 : code === 'ArrowRight' ? 39 : 13, text, unmodifiedText: text });
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', key: name, code, windowsVirtualKeyCode: code === 'Tab' ? 9 : code === 'Backspace' ? 8 : code === 'ArrowRight' ? 39 : 13 });
+};
+const boxValue = (id) => evalJs(`(() => { const f = document.querySelector('[data-view]:not([hidden])').querySelector('#' + ${JSON.stringify(id)}); return f ? f.value : null; })()`);
+const draftsLeft = () => evalJs(`document.querySelector('[data-view]:not([hidden])').querySelectorAll('input[data-draft]').length`);
+const notice = () => evalJs(`(() => { const v = document.querySelector('[data-view]:not([hidden])'); const n = v.querySelector('#params-raw-conflict'); return n ? { text: n.innerText.replace(/[\\s]+/g, ' ').slice(0, 160), buttons: [...n.querySelectorAll('[data-action]')].map((b) => b.dataset.action) } : null; })()`);
+
 const counts = (s, view) => ({ renders: s.renders[view], fit: s.fit, persist: s.persist, start: s.start, refused: s.refused });
 const diff = (a, b, view) => ({ renders: b.renders[view] - a.renders[view], fit: b.fit - a.fit, persist: b.persist - a.persist, start: b.start - a.start, refused: b.refused - a.refused });
 
@@ -278,6 +302,7 @@ for (const view of ['tuning', 'params']) {
   const saveSel = view === 'tuning' ? '[data-action="tune-save"]' : '#params-save';
 
   // 1. typing 1024 with a pause longer than the screens' own 120 ms redraw
+  await fresh();
   await evalJs(`window.__open(${JSON.stringify(view)})`);
   await focusField();
   const t0 = await snap();
@@ -293,6 +318,7 @@ for (const view of ['tuning', 'params']) {
   record(view, 'leaving the field', { during: diff(t1, t2, view), field: f2.value, committed: t2.fits.at(-1)?.[KEY] ?? null });
 
   // 3. typing, then a direct click on Save: the first click must land and carry the final value
+  await fresh();
   await evalJs(`window.__open(${JSON.stringify(view)})`);
   await focusField();
   const s0 = await snap();
@@ -303,6 +329,7 @@ for (const view of ['tuning', 'params']) {
   record(view, 'type then click Save (first click)', { buttonDisabledAttr: box.disabled, during: diff(s0, s1, view), saved: s1.saves.at(-1) ?? null, value: (await field()).value });
 
   // 3b. the same, but the click lands while a redraw is still pending: the first click must not be swallowed
+  await fresh();
   await evalJs(`window.__open(${JSON.stringify(view)})`);
   await focusField();
   const q0 = await snap();
@@ -313,6 +340,7 @@ for (const view of ['tuning', 'params']) {
   record(view, 'click Save with a redraw pending', { buttonDisabledAttr: qbox.disabled, during: diff(q0, q1, view), saved: q1.saves.at(-1) ?? null });
 
   // 3c. leaving a field that was not changed commits nothing
+  await fresh();
   await evalJs(`window.__open(${JSON.stringify(view)})`);
   await focusField();
   const n0 = await snap();
@@ -322,6 +350,7 @@ for (const view of ['tuning', 'params']) {
   record(view, 'leave an unchanged field', { during: diff(n0, n1, view) });
 
   // 4. a value that is not a number: nothing is committed and the field goes back to what it was
+  await fresh();
   await evalJs(`window.__open(${JSON.stringify(view)})`);
   await focusField();
   await typeText('12x', 200);
@@ -331,6 +360,7 @@ for (const view of ['tuning', 'params']) {
   record(view, 'illegal text 12x, left', { during: bad.renders[view] ? { renders: bad.renders[view] } : {}, field: (await field()).value, committed: bad.fits.at(-1)?.[KEY] ?? null });
 
   // 5. clearing the field is the default again
+  await fresh();
   await evalJs(`window.__open(${JSON.stringify(view)})`);
   await focusField();
   await typeText('1024', 200);
@@ -348,9 +378,53 @@ for (const view of ['tuning', 'params']) {
   record(view, 'clear the field, left', { during: diff(c0, c1, view), field: (await field()).value, committed: c1.fits.at(-1)?.[KEY] ?? null });
 }
 
+/* ---------- a new conflict between a number box and the extra arguments ---------- */
+for (const [name, sel] of [['Save and start', '#params-save-start'], ['Save as profile', '[data-action="params-save-profile"]']]) {
+  await fresh();
+  await evalJs(`window.__open('params')`);
+  await focusBox('p-extra_args');
+  await send('Input.insertText', { text: '-t 8' });
+  await sleep(200);
+  await press('Tab', 'Tab');
+  await sleep(400);
+  await focusBox('p-threads');
+  await typeText('4', 150);
+  const c0 = await snap();
+  const box = await clickSelector(sel);
+  await sleep(600);
+  const c1 = await snap();
+  record('params', `new conflict, click ${name}`, {
+    buttonDisabledAttr: box.disabled, during: diff(c0, c1, 'params'), started: c1.start, written: c1.persist,
+    notice: await notice(), threads: await boxValue('p-threads'), extraArgs: await boxValue('p-extra_args'), draftsLeft: await draftsLeft(),
+  });
+}
+
+/* ---------- a number typed and typed back, then Tab: the draft must not stay ---------- */
+for (const view of ['tuning', 'params']) {
+  await fresh();
+  await evalJs(`window.__open(${JSON.stringify(view)})`);
+  const c0 = await snap();
+  await focusBox('p-threads');
+  await typeText('8', 150);
+  await press('Backspace', 'Backspace');
+  await sleep(150);
+  const before = await draftsLeft();
+  const during = await snap();
+  await press('Tab', 'Tab');
+  await sleep(400);
+  const left = await draftsLeft();
+  const s0 = await snap();
+  await focusBox('p-ctx');
+  await press('ArrowRight', 'ArrowRight');
+  await sleep(500);
+  const s1 = await snap();
+  record(view, 'typed back, Tab, then the slider', { draftsWhileTyping: before, whileTyping: diff(c0, during, view), draftsAfterTab: left, afterTab: diff(during, s0, view), slider: diff(s0, s1, view), field: await boxValue('p-threads') });
+}
+
 // --trace: the state of the box after every keystroke, for a look at what a redraw does to a draft
 if (args.includes('--trace')) {
   for (const view of ['tuning', 'params']) {
+    await fresh();
     await evalJs(`window.__open(${JSON.stringify(view)})`);
     await focusField();
     for (const ch of '1024') {
