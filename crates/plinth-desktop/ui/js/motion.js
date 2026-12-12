@@ -88,24 +88,22 @@ export function flip(root, selector, keyAttr, mutate) {
 }
 
 /* ---------- screens ---------- */
-// Only the scrollport participates. The live rail remains clickable, and no copies of inputs,
-// ids or dialogs are inserted into the DOM. Older WebViews use the same atomic commit and slide.
+// The panel swap is an atomic commit plus the panel's own slide (slideView below): the old panel is replaced in the same
+// frame the new one starts to travel, and nothing is captured. A navigation must never hold a whole-document snapshot:
+// between `startViewTransition` and `ready` the captured document cannot be hit-tested, so every trusted click in that
+// window (about 13 ms in WebView2 158) landed on the root element instead of the control under the pointer, and a click
+// on the guide button was simply lost. Only the theme switch, which repaints the whole window at once, still
+// cross-fades through a view transition; older WebViews use the same atomic commit and slide for everything.
 let transition;
 export function swapView(first, commit, wholeWindow = false) {
   transition?.skipTransition();
-  if (first || reduceMotion() || !document.startViewTransition || document.hidden) return commit();
-  const root = document.documentElement;
-  root.classList.toggle('panel-transition', !wholeWindow);
+  if (first || !wholeWindow || reduceMotion() || !document.startViewTransition || document.hidden) return commit();
   let next;
   try { next = document.startViewTransition(commit); }
-  catch { root.classList.remove('panel-transition'); return commit(); }
+  catch { return commit(); }
   transition = next;
   next.ready.catch(() => {}); // a newer navigation may skip the capture
-  const clear = () => {
-    if (transition !== next) return;
-    transition = null;
-    root.classList.remove('panel-transition');
-  };
+  const clear = () => { if (transition === next) transition = null; };
   next.finished.then(clear, clear);
   return next.updateCallbackDone;
 }

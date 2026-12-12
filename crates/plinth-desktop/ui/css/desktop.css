@@ -786,29 +786,18 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
   #onb.onb[open], .guide-target { animation: none; transition: none; }
 }
 
-/* Only the scrollport is captured. Keep the rail, title bar and modal top layer live. */
+/* Nothing is captured any more (js/motion.js): the panel swap is an atomic commit plus the panel's own slide, so the rail,
+   the title bar, the modal top layer and every control under the pointer stay live through a navigation. */
 @media (prefers-reduced-motion: no-preference) {
-  :root.panel-transition { view-transition-name: none; }
   :root {
     --t-release: var(--motion-base) var(--motion-ease-standard);
     --motion-spring-selection: var(--motion-ease-standard);
     --motion-spring-soft: var(--motion-ease-standard);
   }
-  .panel-transition #main { view-transition-name: panel; }
-  :root.panel-transition::view-transition { pointer-events: none; }
-  ::view-transition-group(panel) {
-    animation-duration: var(--motion-short);
-    animation-timing-function: var(--motion-ease-standard);
-  }
-  ::view-transition-old(panel), ::view-transition-new(panel) {
-    animation-timing-function: var(--motion-ease-standard);
-  }
 
   .preferences-group > summary .icon { transition: transform var(--t-release); }
-  .preferences-group > summary, .acc-head, .download-entry {
-    transition: background-color var(--t-fast), color var(--t-fast), border-color var(--t-select),
-      opacity var(--t-fast), scale var(--t-release), margin-bottom var(--motion-medium) var(--motion-ease-standard);
-  }
+  /* One line on purpose: the motion checker reads the whole value of a transition, so nothing in it can hide. */
+  .preferences-group > summary, .acc-head, .download-entry { transition: background-color var(--t-fast), color var(--t-fast), border-color var(--t-select), opacity var(--t-fast), scale var(--t-release); }
   :is(.preferences-group > summary, .acc-head, .download-entry):active {
     scale: var(--motion-scale-in);
     transition-duration: var(--motion-instant);
@@ -820,20 +809,32 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
   }
 
   /* Native details stays keyboard-accessible. Older engines retain the shared opacity entrance. */
-  @supports (interpolate-size: allow-keywords) and selector(details::details-content) {
+  @supports selector(details::details-content) {
     /* The WebView2 layout guard above must take effect after the collapse, not on its first frame. */
     details:not([open]) > :not(summary) { transition: display var(--motion-medium) allow-discrete; }
-    details > summary { transition: margin-bottom var(--motion-medium) var(--motion-ease-standard); }
-    details::details-content {
-      interpolate-size: allow-keywords;
-      height: 0;
-      overflow: clip;
-      opacity: 0;
-      transition: height var(--motion-medium) var(--motion-ease-standard),
-        opacity var(--t-select), content-visibility var(--motion-medium) allow-discrete;
+    /* The collapse is the one documented layout animation (grid rows). The summary, the gap it opens and the content
+       are three tracks of the details itself, so the gap travels with the content instead of popping in, and the
+       content stays one item however many children it holds. */
+    details {
+      display: grid;
+      grid-template-rows: auto 0px 0fr;
+      transition: grid-template-rows var(--motion-medium) var(--motion-ease-standard);
     }
-    details[open]::details-content { height: auto; opacity: 1; }
+    details[open] { grid-template-rows: auto var(--space-8) 1fr; }
+    details > summary { grid-row: 1; }
+    details::before { content: ""; grid-row: 2; }
+    details::details-content { grid-row: 3; overflow: clip; min-height: 0; opacity: 0; }
+    /* Its own line, so the motion checker reads the whole value of the transition. */
+    details::details-content { transition: opacity var(--t-select), content-visibility var(--motion-medium) allow-discrete; }
+    details[open]::details-content { opacity: 1; }
     details[open] > :not(summary) { animation: none; }
+    /* The gap is the middle track now: the summary's own margin would open a second one. */
+    details[open] > summary, .engine-list .eng-card .eng-more[open] > summary { margin-bottom: 0; }
+    /* The content box is its own formatting context now, so a first child's top margin would add to the gap instead
+       of folding into it. This is the one element in the app that brings one. */
+    .est-raw > p { margin-block-start: 0; }
+    .params-file[open] { grid-template-rows: auto 0px 1fr; }
+    .engine-list .eng-card .eng-more[open] { grid-template-rows: auto var(--space-4) 1fr; }
   }
 }
 
