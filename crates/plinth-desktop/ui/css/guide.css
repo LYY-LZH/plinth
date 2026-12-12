@@ -11,6 +11,9 @@
 .guide-dot.is-done { background-color: var(--color-ink); color: var(--color-on-action); }
 
 .guide-tasks { display: flex; flex-direction: column; gap: var(--space-4); flex: 1 1 320px; min-width: 0; }
+/* The real controls stay above anything that travels in the bar: a row that is gliding with a transform becomes a
+   stacking context of its own, and without this it would paint over the buttons it passes. */
+#guide .guide-actions { position: relative; z-index: 1; }
 .guide-row {
   display: flex; align-items: center; gap: var(--space-8); min-width: 0;
   padding: var(--space-4) var(--space-10); border-radius: var(--radius-full);
