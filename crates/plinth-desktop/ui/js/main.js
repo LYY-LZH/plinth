@@ -281,14 +281,18 @@ document.addEventListener('change', (e) => { for (const s of Object.values(SCREE
 document.addEventListener('keydown', (e) => { for (const s of Object.values(SCREENS)) s.onKey?.(e); onboarding.onKey?.(e); });
 // A dialog opened with showModal() closes on backdrop click; Esc (cancel) goes the same way, on the entry path.
 document.addEventListener('close', (e) => { if (e.target?.id === 'dlg-update') $('#update-badge')?.setAttribute('aria-expanded', 'false'); }, true);
-document.addEventListener('click', (e) => { if (e.target instanceof HTMLDialogElement && e.target.id !== 'onb') closeDlg(e.target); });
-document.addEventListener('cancel', (e) => { if (e.target instanceof HTMLDialogElement && e.target.id !== 'onb') { e.preventDefault(); closeDlg(e.target); } }, true);
+// A dialog that says it is busy (`data-busy="true"`: a run it started is still going) is not dismissed by the backdrop,
+// by Escape or by the native cancel: stopping that run is its own explicit button, and a dialog that closed itself
+// would hide what the run did. Every other dialog closes as before.
+const dismissible = (d) => d instanceof HTMLDialogElement && d.id !== 'onb' && d.dataset?.busy !== 'true';
+document.addEventListener('click', (e) => { if (dismissible(e.target)) closeDlg(e.target); });
+document.addEventListener('cancel', (e) => { if (dismissible(e.target)) { e.preventDefault(); closeDlg(e.target); } }, true);
 // Escape always closes what is open (issue #78): the native `cancel` above is the first line, but a synthetic or
 // swallowed one must not leave a modal dialog — and its dim backdrop — up with nothing to close it. The onboarding
 // dialog is excluded here too: its own step handling owns Escape (it saves where you stopped).
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
-  const d = document.querySelector('dialog[open]:not(#onb)');
+  const d = [...document.querySelectorAll('dialog[open]')].find((x) => dismissible(x));
   if (d) { e.preventDefault(); closeDlg(d); }
 }, true);
 

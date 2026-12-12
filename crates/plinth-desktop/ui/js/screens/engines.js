@@ -4,6 +4,7 @@ import { $, esc, ico, toast, bad, fmtGb, hint, ENGINE_NAME, ENGINE_BADGE, ENGINE
 import { S, selectedCard, setCurrent, instanceBusy, notify, refresh } from '../store.js';
 import { engUpdActions, engUpdCard, paintEngUpd, smokeHtml } from '../engupd.js';
 import { foundTestView } from '../foundtest.js';
+import * as official from '../official.js';
 import { api } from '../api.js';
 import { H, buildText } from '../hub.js';
 import { flip } from '../motion.js';
@@ -159,7 +160,10 @@ function engineFolders() {
   const row = (f) => {
     if (f.usable === false) {
       const exe = f.exe ? `<span class="t-meta mono">${esc(f.exe)}</span>` : '';
-      return `<li>${ico(ENGINE_ICON[f.engine] || 'engine-llama', true)}<span class="grow"><span class="t-item">${esc(f.name)} <span class="badge mist">${t('studio.found_not_usable')}</span></span><span class="t-meta mono">${esc(f.root)}</span>${exe}<span class="t-meta">${esc(f.reason || '')}</span></span></li>`;
+      // Basalt only: the explicit check against the official package of a release the person names (issue #281). Nothing is
+      // fetched and nothing is imported by opening it; the dialog shows what the check would do before anything is confirmed.
+      const verify = f.engine === 'basalt' ? `<button class="btn btn-ghost sm" data-action="official-open" data-root="${esc(f.root)}" ${busy ? 'aria-disabled="true"' : ''}>${ico('verify', true)}${t('official.entry')}</button>` : '';
+      return `<li>${ico(ENGINE_ICON[f.engine] || 'engine-llama', true)}<span class="grow"><span class="t-item">${esc(f.name)} <span class="badge mist">${t('studio.found_not_usable')}</span></span><span class="t-meta mono">${esc(f.root)}</span>${exe}<span class="t-meta">${esc(f.reason || '')}</span></span>${verify}</li>`;
     }
     const sampleButtons = f.engine === 'llama_cpp' ? `<span class="chips">
       <button class="btn btn-ghost sm" data-action="found-use" data-eng="llama_cpp" data-root="${esc(f.root)}" data-pick="true" ${busy ? 'aria-disabled="true"' : ''}>${t('engupd.pick_found')}</button>
@@ -234,6 +238,7 @@ export function render() {
 
 /** Anything else that changed: an install tick patches itself, other notices redraw the page. */
 export function update(what) {
+  if (what === 'official') { official.draw(); return; }
   if (what === 'found') { render(); return; }
   if (what === 'engine') {
     const et = S.engineTask;
@@ -251,8 +256,13 @@ export function update(what) {
   if (what === 'refresh' || what === 'current' || what === 'instance') render();
 }
 
+/** What is typed into the official-folder dialog, and Enter in its fields. */
+export function onInput(e) { official.onInput(e); }
+export function onKey(e) { official.onKey(e); }
+
 export const actions = {
   ...engUpdActions,
+  ...official.actions,
   async 'eng-install'(b) {
     const id = b.dataset.eng, e = S.engines.find((x) => x.id === id);
     try {

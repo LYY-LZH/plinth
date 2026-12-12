@@ -115,6 +115,10 @@ codes! {
     BasaltOfficialPackageMismatch = "basalt_official_package_mismatch" ["name", "expected", "actual"] WhatWhy;
     BasaltOfficialFolderDiffers = "basalt_official_folder_differs" ["path", "detail"] WhatWhy;
     BasaltOfficialVerified = "basalt_official_verified" ["release", "folder", "files"] Text;
+    // The explicit check was started with a confirmation that does not belong to what it would do now (or with none at
+    // all): the folder, the release, the package, its checksum or the traffic changed since the window showed them, so
+    // nothing was fetched and nothing was imported and the check has to be confirmed again. `detail` says what changed.
+    BasaltOfficialConfirmChanged = "basalt_official_confirm_changed" ["detail"] WhatWhy;
     StrataNoPleSource = "strata_no_ple_source" ["model", "tensor", "file", "renamed"] WhatWhy;
     // A native Strata package whose companions are not where Plinth looked (issues #75 and #94): the file that is
     // missing, every place it was looked for, and the fix. `pack_dir` is the folder the files belong in, so the error

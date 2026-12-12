@@ -27,6 +27,7 @@ mod monitor;
 mod mtp;
 mod netdiag;
 mod notify;
+mod official;
 mod prepare;
 mod qeng;
 mod remote;
@@ -212,6 +213,12 @@ pub fn run() {
             engupd::engine_update_cancel,
             engupd::engine_rollback,
             engupd::engine_update_prepare,
+            // The explicit official-folder check of a Basalt release folder (issue #281 follow-up 2): what it would do
+            // (nothing is fetched), the confirmed run, its cancel, and the local package picker.
+            official::engine_official_offer,
+            official::engine_official_verify,
+            official::engine_official_cancel,
+            official::pick_official_package,
             cmds::prepare_plan,
             cmds::prepare_run,
             cmds::basalt_pack_run,

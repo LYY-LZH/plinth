@@ -60,6 +60,13 @@ export const api = {
   engineUseFound: (engine, root, pick_sample = false, health_only = false) => call('engine_use_found', { engine, root, pick_sample, health_only }),
   engineInstall: (engine, confirm = false) => call('engine_install', { engine, confirm }),
   engineInstallPlan: (engine) => call('engine_install_plan', { engine }),
+  // The explicit official-folder check of a Basalt release folder (issue #281 follow-up 2). `engineOfficialOffer` fetches
+  // nothing; `engineOfficialVerify` runs only with the confirmation block the offer answered, and the run reports on
+  // `official://state`.
+  engineOfficialOffer: (engine, root, release = '', pkg = '') => call('engine_official_offer', { engine, root, release: release || null, package: pkg || null }),
+  engineOfficialVerify: (engine, root, release, pkg, confirmed) => call('engine_official_verify', { engine, root, release: release || null, package: pkg || null, confirmed }),
+  engineOfficialCancel: (task_id) => call('engine_official_cancel', { task_id }),
+  pickOfficialPackage: () => call('pick_official_package'),
   engineUpdatesCheck: (refresh = false) => call('engine_updates_check', { refresh }),
   engineUpdateStatus: () => call('engine_update_status'),
   engineUpdatePrepare: (engine) => call('engine_update_prepare', { engine }),
