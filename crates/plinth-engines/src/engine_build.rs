@@ -720,12 +720,21 @@ mod tests {
     #[test]
     fn the_same_folder_spelled_differently_is_still_the_source() {
         let i = ordinary();
-        // another spelling of the same directory: through a `..` step, and in another case
+        // another spelling of the same directory: through a `..` step
         let name = i.source.file_name().unwrap().to_string_lossy().to_string();
         let other = i.source.join("..").join(&name);
         assert!(source_still_is(&i.build, &other, &other.join("bin/basalt.exe")));
-        let upper = i.source.parent().unwrap().join(name.to_uppercase());
-        assert!(source_still_is(&i.build, &upper, &upper.join("bin/basalt.exe")), "a junction, a short path or another case is the same folder");
+        // and, where the file system does not tell cases apart, in another case (a junction or a short 8.3 path is the
+        // same folder for the same reason)
+        if cfg!(windows) {
+            let upper = i.source.parent().unwrap().join(name.to_uppercase());
+            assert!(source_still_is(&i.build, &upper, &upper.join("bin/basalt.exe")), "another case is the same folder on Windows");
+        }
+        // on a file system that does tell cases apart, another case is another folder
+        if cfg!(unix) {
+            let upper = i.source.parent().unwrap().join(name.to_uppercase());
+            assert!(!source_still_is(&i.build, &upper, &upper.join("bin/basalt.exe")), "on a case-sensitive file system another case is another folder");
+        }
     }
 
     #[test]
