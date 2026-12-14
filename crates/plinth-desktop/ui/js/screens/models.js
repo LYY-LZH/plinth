@@ -393,11 +393,24 @@ async function useModel(repo, file, then = 'prepare', engine = null) {
   // The selection names a real file, never an offline card's variant id (issue #76): a live card's names
   // are already real; a catalog card's id gains its `.gguf` and its first-shard suffix here.
   const fileName = realFileName(c, f);
-  const remembered = S.current?.repo === repo && (S.current.file === fileName || S.current.file === f.name) && S.current.revision === revision ? S.current.engine : null;
+  // A local card names a repo/file, not an imported folder. Save the exact file id only
+  // when that choice unambiguously names one unpinned entry in this library.
+  let libraryId = null;
+  if (c.local && !revision) {
+    const matches = S.library.filter((l) => l.repo === repo && !l.revision)
+      .flatMap((l) => (l.files || []).filter((x) => x.name === fileName).map((x) => ({ row: l, file: x })));
+    if (matches.some(({ row }) => row.source === 'import')) {
+      if (matches.length !== 1 || !matches[0].file.id) return false;
+      libraryId = matches[0].file.id;
+    }
+  }
+  const remembered = S.current?.repo === repo && (S.current.file === fileName || S.current.file === f.name)
+    && S.current.revision === revision && (!S.current.library_id || !libraryId || S.current.library_id === libraryId)
+    ? S.current.engine : null;
   // The specialist prepare routes require local GGUF files before conversion.
   const firstDownload = revision && !f.native_engine && !librarySelection({ repo, file: fileName, revision });
   const selectedEngine = f.native_engine || engine || (firstDownload ? 'llama_cpp' : remembered || c.engine_default || f.verdict.engine || c.engines[0]) || 'llama_cpp';
-  const saved = await setCurrent({ repo, file: fileName, engine: selectedEngine, ...(revision ? { revision } : {}), ...(c.source && !(S.settings?.smart_source && c.source_explicit === false && !revision) ? { source: c.source } : {}) });
+  const saved = await setCurrent({ repo, file: fileName, engine: selectedEngine, ...(revision ? { revision } : libraryId ? { library_id: libraryId } : {}), ...(c.source && !(S.settings?.smart_source && c.source_explicit === false && !revision) ? { source: c.source } : {}) });
   // A refused save is already worded by setCurrent; the page stays where it was, so `null` says "reported" and
   // the callers must not add their own "this model cannot be used" note (false is only a real refusal of the card).
   if (!saved.ok) return null;
