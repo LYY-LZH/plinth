@@ -470,8 +470,7 @@ pub struct LaunchOptions {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mtp: bool,
     /// Keep every part of this launch off the graphics card even on a GPU build: `-ngl 0`, the draft model with `-ngld 0`,
-    /// the vision projector with `--no-mmproj-offload`. Set by auto-load when the approved estimate is the processor plan,
-    /// so the plan that was approved is the plan that runs. Never saved with a model's launch.
+    /// the vision projector with `--no-mmproj-offload`. Explicit only, never inferred from a fit report.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub force_cpu: bool,
     /// The per-layer token table (PLE) Strata reads with `--ple-gguf`, when the person chose the file
@@ -1000,7 +999,8 @@ impl Tuning {
     /// The fields that are set and that `engine` has no option for.
     pub fn ignored_by(&self, engine: EngineId, strata_native: bool) -> Vec<&'static str> {
         let ok = Self::supported(engine, strata_native);
-        self.set_fields().into_iter().filter(|f| !ok.contains(f)).collect()
+        let spec_off = engine == EngineId::Strata && !strata_native && self.drafting == Some(Drafting::Off);
+        self.set_fields().into_iter().filter(|f| !ok.contains(f) && !(spec_off && *f == "drafting")).collect()
     }
 
     /// A plan warning for the fields set that `engine` ignores, or `None`.
@@ -1504,17 +1504,11 @@ pub mod extra_args {
         ("device", &["-dev", "--device"]),
         ("mmproj_offload", &["--mmproj-offload", "--no-mmproj-offload"]),
     ];
-    /// The flags the Strata engine program itself takes (its native and GGUF routes in `strata::native_args`/`gguf_args`):
-    /// the model/pack paths, the context, the device, `--kv` and the reserves Plinth sizes and passes. `--vision` is
-    /// Plinth-owned too: the engine opens a picture file Plinth itself names.
+    // Keep ownership of paths and devices. Inference arguments override generated values.
     const STRATA_OWNED: &[&str] = &[
-        "--model", "--pack", "--native", "--native-dense-gguf", "--ple-gguf", "--expert-profile", "--max-ctx",
-        "--max-context", "--device", "--gpu", "--kv", "--vram-reserve", "--vram-reserve-mib", "--vision",
+        "--model", "--pack", "--native", "--native-dense-gguf", "--ple-gguf", "--expert-profile", "--device", "--gpu", "--vision",
     ];
-    /// The flags the PolyStrata engine program itself takes (`polystrata::engine_args`). `--kv` and `--conversation-cache-mib`
-    /// are **not** here: a person may name either in their extra arguments, and it then wins over Plinth's own value (Plinth
-    /// writes no second copy, and their word is what the estimate uses too).
-    const POLYSTRATA_OWNED: &[&str] = &["--model", "--max-context", "--max-ctx", "--device", "--gpu"];
+    const POLYSTRATA_OWNED: &[&str] = &["--model", "--device", "--gpu"];
 
     /// Whether the person's own extra arguments name the thinking level the engine takes at start: `--reasoning-effort
     /// <level>`, or the `--reasoning-effort=<level>` spelling.
@@ -1670,7 +1664,7 @@ mod tests {
             assert!(check_extra_args_for(EngineId::LlamaCpp, false, &args).is_ok(), "{ok:?} is not the owned option");
         }
         // other engines keep their own boundaries
-        assert!(check_extra_args_for(EngineId::Strata, false, &["--max-context".into(), "8192".into()]).is_err());
+        assert!(check_extra_args_for(EngineId::Strata, false, &["--max-context".into(), "8192".into()]).is_ok());
         assert!(check_extra_args_for(EngineId::Strata, true, &["--vision".into(), "p.strata".into()]).is_err());
         assert!(check_extra_args_for(EngineId::Polystrata, false, &["--model".into(), "x.gguf".into()]).is_err());
         // a flag of another engine's is not this engine's business
