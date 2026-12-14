@@ -150,6 +150,9 @@ fn verdict(j: &Judge) -> Value {
             "verified": j.verified, "estimate": !j.verified,
             "gpu_layers": Value::Null, "total_layers": j.total_layers, "cpu_moe": false,
         });
+        if level == 1 && (p.is_none() || !build.supports(j.arch) || matches!(j.kind, ModelKind::Embedding)) {
+            v["level_label"] = json!("unverified");
+        }
         if let Some(p) = p {
             match p.offload {
                 Offload::GpuLayers { gpu_layers, total_layers } => {
@@ -165,18 +168,19 @@ fn verdict(j: &Judge) -> Value {
         }
         v
     };
-    if !build.supports(j.arch) {
-        return mk(3, Coded::new(Code::VerdictArchUnsupported).with("arch", j.arch).with("tag", build.tag.clone()));
-    }
     match j.kind {
         ModelKind::Chat => {}
-        ModelKind::Embedding => return mk(3, Coded::new(Code::VerdictEmbedding)),
+        ModelKind::Embedding => return mk(1, Coded::new(Code::VerdictEmbedding)),
         ModelKind::Audio => return mk(3, Coded::new(Code::VerdictAudio)),
         ModelKind::Diffusion => return mk(3, Coded::new(Code::VerdictDiffusion)),
         ModelKind::DraftHead => return mk(3, Coded::new(Code::VerdictDraftHead)),
+        ModelKind::Other if j.arch == "(unknown)" => {}
         ModelKind::Other => return mk(3, Coded::new(Code::VerdictOtherKind)),
     }
-    let Some(p) = j.plan.as_ref() else { return mk(3, Coded::new(Code::VerdictNoEstimate)) };
+    if !build.supports(j.arch) {
+        return mk(1, Coded::new(Code::VerdictArchUnsupported).with("arch", j.arch).with("tag", build.tag.clone()));
+    }
+    let Some(p) = j.plan.as_ref() else { return mk(1, Coded::new(Code::VerdictNoEstimate)) };
     if !p.fits {
         return mk(
             2,
@@ -519,6 +523,12 @@ pub fn offline_error(e: &str) -> bool {
     e.contains("\"hub_unreachable\"")
 }
 
+/// Hits asked of each registry for one free-text search. More than the page shows, so a hit that
+/// fails to probe can be replaced by the next match instead of leaving the page short (#294).
+const SEARCH_HITS_PER_REGISTRY: usize = 20;
+/// Cards one search page shows.
+const SEARCH_CARDS: usize = 6;
+
 pub async fn search(app: &Arc<App>, query: &str, sort: &str) -> Result<Vec<Value>, String> {
     let prof = app.hardware().await;
     let hw = hub_hardware(&prof);
@@ -588,11 +598,11 @@ pub async fn search(app: &Arc<App>, query: &str, sort: &str) -> Result<Vec<Value
     for kind in kinds {
         let hits = match kind {
             RepoSource::HuggingFace => match app.hub_client() {
-                Ok(c) => discovery::search_gguf(&c, q, 10).await.map_err(|e| errors::from_hub(&e)),
+                Ok(c) => discovery::search_gguf(&c, q, SEARCH_HITS_PER_REGISTRY).await.map_err(|e| errors::from_hub(&e)),
                 Err(e) => Err(e),
             },
             RepoSource::ModelScope => match app.ms_client() {
-                Ok(c) => c.search(q, 10).await.map_err(|e| errors::from_hub(&e)),
+                Ok(c) => c.search(q, SEARCH_HITS_PER_REGISTRY).await.map_err(|e| errors::from_hub(&e)),
                 Err(e) => Err(e),
             },
         };
@@ -624,26 +634,22 @@ pub async fn search(app: &Arc<App>, query: &str, sort: &str) -> Result<Vec<Value
         }
         return Err(errors::from_hub(&HubError::NotFound { what: q.into() }));
     }
-    let mut set = tokio::task::JoinSet::new();
-    for (i, (h, kind)) in listed.iter().take(6).enumerate() {
-        let (app, repo, kind) = (app.clone(), h.id.clone(), *kind);
-        set.spawn(async move { (i, probe_cached_source(&app, &repo, "main", Some(kind)).await) });
-    }
-    let mut got: Vec<(usize, Value)> = vec![];
-    let mut last_err = String::new();
+    // Probe until the page is full or the hits run out, refilling each slot as
+    // its probe fails: a hit that fails to probe must not shrink the page when
+    // later matches were never tried (#294), and one slow hit must not hold
+    // the backfill up until the deadline. One deadline bounds the whole search.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
-    loop {
-        match tokio::time::timeout_at(deadline, set.join_next()).await {
-            Ok(Some(Ok((i, Ok((rep, _)))))) => match card_from_probe(app, &root, &rep, &hw, &facts) {
-                Ok(c) => got.push((i, c)),
-                Err(e) => last_err = e,
-            },
-            Ok(Some(Ok((_, Err(e))))) => last_err = e,
-            Ok(Some(Err(_))) => {}
-            Ok(None) | Err(_) => break,
+    let (got, probe_err) = discovery::probe_until_full(listed.len(), SEARCH_CARDS, deadline, |i| {
+        let (h, kind) = &listed[i];
+        let (app, repo, kind) = (app.clone(), h.id.clone(), *kind);
+        let (root, hw, facts) = (root.clone(), hw.clone(), facts.clone());
+        async move {
+            let (rep, _) = probe_cached_source(&app, &repo, "main", Some(kind)).await?;
+            card_from_probe(&app, &root, &rep, &hw, &facts)
         }
-    }
-    got.sort_by_key(|g| g.0);
+    })
+    .await;
+    let last_err = probe_err.unwrap_or_default();
     if got.is_empty() {
         return Err(if last_err.is_empty() { errors::from_hub(&HubError::NotFound { what: q.into() }) } else { last_err });
     }
@@ -769,6 +775,18 @@ pub async fn refresh_catalog(app: &Arc<App>) -> Result<(String, usize), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_catalog_data_does_not_block_selection() {
+        let hw = Hardware::new(16.0, 32.0);
+        let check = |arch: &str, kind| verdict(&Judge { arch, kind, plan: None, verified: false, total_layers: 0, hw: &hw, file_bytes: 1 });
+        for v in [check("future", ModelKind::Chat), check("llama", ModelKind::Chat), check("bert", ModelKind::Embedding)] {
+            assert_eq!(v["level"], "slow");
+            assert_eq!(v["level_label"], "unverified");
+            assert_eq!(v["engine"], "llama_cpp");
+        }
+        assert_eq!(check("future", ModelKind::DraftHead)["level"], "unsupported");
+    }
 
     #[test]
     fn repo_ids_and_links_are_recognised() {
