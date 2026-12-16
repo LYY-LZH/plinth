@@ -65,7 +65,15 @@ function recovery(code, p, raw) {
     case 'engine_download_needed': case 'qeng_not_installed': case 'no_build': return [t('launchCheck.engine'), prepare];
     case 'qeng_unsupported': return [t('launchCheck.hardware'), engines];
     case 'start_unknown_arch': case 'engine_unknown': return [t('launchCheck.arch'), engines];
-    case 'qeng_needs_convert': case 'start_pack_too_old': return [what, prepare];
+    case 'qeng_needs_convert': {
+      // Sizes are measured at the conversion target. The legacy drive hint is only a letter on Windows;
+      // a slash or backslash is not a volume label. Missing hints must not hide real measurements.
+      const sizeKnown = Number.isFinite(p.size) && p.size >= 0;
+      const drive = typeof p.drive === 'string' && p.drive.length === 1 && /[a-z]/i.test(p.drive) ? p.drive.toUpperCase() : null;
+      const free = Number.isFinite(p.free) && p.free >= 0 ? p.free : null;
+      return [sizeKnown ? msgText({ code, params: { ...p, drive, free } }) : what, prepare];
+    }
+    case 'start_pack_too_old': return [what, prepare];
     case 'strata_ple_missing': case 'strata_tokenizer_missing': case 'strata_no_ple_source': return [what, prepare];
     case 'start_model_unreadable': case 'shard_missing': case 'not_gguf': case 'model_files_missing': return [what, ['choose-file', 'studio.see_downloaded']];
     case 'params_file_invalid': case 'params_file_conflict': case 'params_file_unwritable': case 'invalid_preset': case 'profile_unusable': case 'profile_engine_mismatch': return [what, params];
