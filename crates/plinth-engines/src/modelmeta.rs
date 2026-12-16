@@ -885,6 +885,39 @@ mod tests {
     }
 
     #[test]
+    fn bad_values_are_refused_and_nothing_is_written() {
+        let (d, lib) = lib_with(&[M]);
+        let s = ModelStore::new(&lib);
+        let file = d.path().join("models/o/r/main").join(FILE_NAME);
+        let mut cases: Vec<LaunchProfile> = vec![];
+        for name in ["", " pad", "x".repeat(97).as_str(), "tab\there"] {
+            cases.push(LaunchProfile::new(name));
+        }
+        let mut p = LaunchProfile::new("ctx");
+        p.context = Some(10);
+        cases.push(p);
+        let mut p = LaunchProfile::new("alias");
+        p.alias = Some("a\nb".into());
+        cases.push(p);
+        let mut p = LaunchProfile::new("draft");
+        p.draft_model = Some("../../etc/x.gguf".into());
+        cases.push(p);
+        for c in cases {
+            let e = s.save_profile(M, c.clone()).unwrap_err();
+            assert_eq!((e.status, e.code.as_str()), (422, "invalid_model_settings"), "{c:?}");
+        }
+        assert!(!file.exists(), "a refused change must not create the file");
+        s.save_profile(M, LaunchProfile::new("Dup")).unwrap();
+        assert!(s.save_profile(M, LaunchProfile::new("dup")).is_err(), "names differ by more than case");
+        for i in 0..MAX_PROFILES {
+            let _ = s.save_profile(M, LaunchProfile::new(format!("p{i}")));
+        }
+        assert!(s.get(M).unwrap().profiles.len() <= MAX_PROFILES);
+        assert!(s.set_mmproj(M, MmprojSetting::File { file: "o/r/main/missing-mmproj.gguf".into() }).is_err());
+        assert!(s.set_mmproj("o/r/main/nope.gguf", MmprojSetting::Off).is_err(), "the model must exist");
+    }
+
+    #[test]
     fn concurrent_writers_preserve_every_profile() {
         const CHILD_ROOT: &str = "PLINTH_TEST_MODELMETA_ROOT";
         const CHILD_INDEX: &str = "PLINTH_TEST_MODELMETA_INDEX";
@@ -920,39 +953,6 @@ mod tests {
         }
         assert!(d.path().join("derived").join(LOCK_FILE_NAME).is_file());
         assert!(!d.path().join("models/o/r/main").join(LOCK_FILE_NAME).exists(), "the lock is not model content");
-    }
-
-    #[test]
-    fn bad_values_are_refused_and_nothing_is_written() {
-        let (d, lib) = lib_with(&[M]);
-        let s = ModelStore::new(&lib);
-        let file = d.path().join("models/o/r/main").join(FILE_NAME);
-        let mut cases: Vec<LaunchProfile> = vec![];
-        for name in ["", " pad", "x".repeat(97).as_str(), "tab\there"] {
-            cases.push(LaunchProfile::new(name));
-        }
-        let mut p = LaunchProfile::new("ctx");
-        p.context = Some(10);
-        cases.push(p);
-        let mut p = LaunchProfile::new("alias");
-        p.alias = Some("a\nb".into());
-        cases.push(p);
-        let mut p = LaunchProfile::new("draft");
-        p.draft_model = Some("../../etc/x.gguf".into());
-        cases.push(p);
-        for c in cases {
-            let e = s.save_profile(M, c.clone()).unwrap_err();
-            assert_eq!((e.status, e.code.as_str()), (422, "invalid_model_settings"), "{c:?}");
-        }
-        assert!(!file.exists(), "a refused change must not create the file");
-        s.save_profile(M, LaunchProfile::new("Dup")).unwrap();
-        assert!(s.save_profile(M, LaunchProfile::new("dup")).is_err(), "names differ by more than case");
-        for i in 0..MAX_PROFILES {
-            let _ = s.save_profile(M, LaunchProfile::new(format!("p{i}")));
-        }
-        assert!(s.get(M).unwrap().profiles.len() <= MAX_PROFILES);
-        assert!(s.set_mmproj(M, MmprojSetting::File { file: "o/r/main/missing-mmproj.gguf".into() }).is_err());
-        assert!(s.set_mmproj("o/r/main/nope.gguf", MmprojSetting::Off).is_err(), "the model must exist");
     }
 
     #[test]
