@@ -34,7 +34,7 @@
 //! bad profile names, out-of-range numbers and ids that leave the library are refused with a plain message. An
 //! entry that does not pass is reported for that model only (`settings_error`); the other models of the folder,
 //! and fields this version does not know, are kept as they are when something is saved. Writes go through a
-//! temporary file and a rename, one writer at a time.
+//! temporary file and a rename, one writer at a time within and across processes.
 
 use plinth_core::msg::{Code, HasCode};
 use std::collections::BTreeMap;
@@ -309,6 +309,18 @@ pub(crate) fn read_dir_entries(dir: &Path) -> BTreeMap<String, Result<ModelMeta,
 }
 
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
+const LOCK_FILE_NAME: &str = ".model-settings.lock";
+
+fn lock_file(root: &Path) -> Result<std::fs::File, ManageError> {
+    let path = root.join("derived").join(LOCK_FILE_NAME);
+    let fail = |e: std::io::Error| ManageError::new(500, Code::SettingsNotSaved, format!("cannot lock {}: {e}", path.display()));
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(fail)?;
+    }
+    let file = std::fs::File::options().read(true).write(true).create(true).truncate(false).open(&path).map_err(fail)?;
+    fs4::FileExt::lock(&file).map_err(fail)?;
+    Ok(file)
+}
 
 fn write_atomic(dir: &Path, f: &FolderFile) -> Result<(), String> {
     let target = dir.join(FILE_NAME);
@@ -356,6 +368,7 @@ impl ModelStore {
     pub fn update<R>(&self, id: &str, f: impl FnOnce(&mut ModelMeta) -> Result<R, ManageError>) -> Result<R, ManageError> {
         let (dir, file) = self.locate(id)?;
         let _g = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _write_guard = lock_file(self.lib.root())?;
         let mut folder = read_folder(&dir).map_err(invalid)?;
         let mut meta = entry_of(&folder, &file, &dir).map_err(invalid)?;
         let out = f(&mut meta)?;
@@ -869,6 +882,44 @@ mod tests {
         assert_eq!((m.profiles.len(), m.default_profile), (1, None));
         assert_eq!(s.delete_profile(M, "a").unwrap_err().status, 404);
         assert_eq!(s.set_default_profile(M, Some("nope")).unwrap_err().code, "profile_not_found");
+    }
+
+    #[test]
+    fn concurrent_writers_preserve_every_profile() {
+        const CHILD_ROOT: &str = "PLINTH_TEST_MODELMETA_ROOT";
+        const CHILD_INDEX: &str = "PLINTH_TEST_MODELMETA_INDEX";
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            let index = std::env::var(CHILD_INDEX).unwrap();
+            let lib = Library::new(PathBuf::from(root));
+            let mut p = LaunchProfile::new(format!("writer-{index}"));
+            p.context = Some(2048 + index.parse::<u32>().unwrap());
+            ModelStore::new(&lib).save_profile(M, p).unwrap();
+            return;
+        }
+
+        let (d, lib) = lib_with(&[M]);
+        let mut children = Vec::new();
+        for index in 0..8 {
+            children.push(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .arg("modelmeta::tests::concurrent_writers_preserve_every_profile")
+                    .arg("--exact")
+                    .env(CHILD_ROOT, d.path())
+                    .env(CHILD_INDEX, index.to_string())
+                    .spawn()
+                    .unwrap(),
+            );
+        }
+        for mut child in children {
+            assert!(child.wait().unwrap().success());
+        }
+        let meta = ModelStore::new(&lib).get(M).unwrap();
+        assert_eq!(meta.profiles.len(), 8, "{:?}", meta.profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>());
+        for index in 0..8 {
+            assert!(meta.profiles.iter().any(|p| p.name == format!("writer-{index}")));
+        }
+        assert!(d.path().join("derived").join(LOCK_FILE_NAME).is_file());
+        assert!(!d.path().join("models/o/r/main").join(LOCK_FILE_NAME).exists(), "the lock is not model content");
     }
 
     #[test]
