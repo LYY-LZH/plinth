@@ -372,6 +372,43 @@ fn a_second_part_of_another_content_or_a_missing_one_is_not_the_sc117_set() {
 }
 
 #[test]
+fn strata_reports_missing_gguf_tool_without_downloading_or_editing_control() {
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    let build = strata_build(&lib, t.path());
+    let strata = StrataAdapter::new(lib);
+    let initial = strata.gguf_inputs(&build).unwrap().fingerprint().unwrap();
+    let helper = build.components["control_dir"].join("tools").join("make_profile.py");
+    let original = std::fs::read(&helper).unwrap();
+    std::fs::remove_file(&helper).unwrap();
+    let error = strata.gguf_inputs(&build).unwrap_err();
+    assert!(matches!(
+        &error,
+        crate::Error::Io { path, source } if path == &helper && source.kind() == std::io::ErrorKind::NotFound
+    ));
+    let coded = error.coded();
+    assert_eq!(coded.code, Code::IoError);
+    assert_eq!(coded.params["path"], helper.to_string_lossy().as_ref());
+    assert!(coded.params["detail"].as_str().unwrap().contains("managed Strata"));
+    let error = error.to_string();
+    assert!(error.contains("Strata GGUF preparation requires"), "{error}");
+    assert!(error.contains("make_profile.py"), "{error}");
+    assert!(error.contains("managed Strata"), "{error}");
+    assert!(!helper.exists());
+    std::fs::create_dir(&helper).unwrap();
+    let unreadable = strata.gguf_inputs(&build).unwrap_err();
+    assert!(matches!(
+        &unreadable,
+        crate::Error::Io { path, source } if path == &helper && source.kind() != std::io::ErrorKind::NotFound
+    ), "a directory is not an absent helper: {unreadable:?}");
+    let unreadable = unreadable.to_string();
+    assert!(!unreadable.contains("which is missing"), "{unreadable}");
+    std::fs::remove_dir(&helper).unwrap();
+    std::fs::write(helper, original).unwrap();
+    assert_eq!(initial, strata.gguf_inputs(&build).unwrap().fingerprint().unwrap());
+}
+
+#[test]
 fn strata_and_polystrata_never_share_a_prepared_folder_between_files_of_the_same_sizes() {
     let t = tempfile::tempdir().unwrap();
     let lib = Library::new(t.path().join("lib"));
@@ -1444,20 +1481,21 @@ mod native_pack_approval {
     /// Pictures on a native pack: the plan's sentence, and the `--vision <absolute path>` line the engine reads. No GPU, no real
     /// pack, and the picture file itself is a few bytes here: what is under test is who writes what, not the shard.
     #[test]
-    fn the_picture_file_of_a_native_pack_reaches_the_argument_line_only_with_an_engine_that_reads_it() {
+    fn the_native_picture_file_is_requested_unless_the_engine_or_control_rules_it_out() {
         let args_of = |cfg: &serde_json::Value| -> Vec<String> { cfg["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap().to_string()).collect() };
 
         // a build nobody can ask (its exe here is a stub that does not run) and that is not in Plinth's table of measured builds:
-        // pictures are off whatever its version, the plan says it is not known, and no flag is written even with the file beside the pack
+        // Ask for pictures when the companion exists, without promising support.
         let old = fixture_with("0.1.74");
+        let build = crate::engine_build::installed_builds(&old.lib, EngineId::Strata).into_iter().next().unwrap();
+        std::fs::write(build.root.join("engine-component.json"), r#"{"version":"0.1.74","files":[]}"#).unwrap();
         let companion = old.model.first().parent().unwrap().join(crate::qwen4::NATIVE_VISION.file_name());
         std::fs::write(&companion, b"a picture shard").unwrap();
         let plan = old.strata.plan(&old.model, &LaunchOptions::default()).unwrap();
-        let sentence = plan.steps.iter().find(|s| s.starts_with("Images are off:")).unwrap_or_else(|| panic!("{:?}", plan.steps));
-        assert!(sentence.contains("it is not known that this route's engine reads pictures") && sentence.contains("Plinth cannot tell whether this engine reads pictures"), "{sentence}");
-        assert!(!sentence.contains("0.1.74") && !sentence.contains("ignores it"), "the version is not the reason: {sentence}");
+        let sentence = plan.steps.iter().find(|s| s.starts_with("Images requested:")).unwrap_or_else(|| panic!("{:?}", plan.steps));
+        assert!(sentence.contains("Plinth cannot tell whether this engine reads pictures"), "{sentence}");
         let (cfg, _) = run_config_of(&old);
-        assert!(!args_of(&cfg).iter().any(|a| a == "--vision"), "{:?}", args_of(&cfg));
+        assert!(args_of(&cfg).windows(2).any(|a| a[0] == "--vision" && a[1] == companion.to_string_lossy()), "{:?}", args_of(&cfg));
         // unknown never refuses the start: the prepare above went through
         // a build of ANY name whose engine said vision=1 reads pictures: here a build named 0.1.74 with a record that says so
         let named_old = fixture_with("0.1.74");
@@ -1465,7 +1503,7 @@ mod native_pack_approval {
         let companion = named_old.model.first().parent().unwrap().join(crate::qwen4::NATIVE_VISION.file_name());
         std::fs::write(&companion, b"a picture shard").unwrap();
         let plan = named_old.strata.plan(&named_old.model, &LaunchOptions::default()).unwrap();
-        let sentence = plan.steps.iter().find(|s| s.starts_with("Images are on:")).unwrap_or_else(|| panic!("{:?}", plan.steps));
+        let sentence = plan.steps.iter().find(|s| s.starts_with("Images requested:")).unwrap_or_else(|| panic!("{:?}", plan.steps));
         assert!(sentence.contains("the engine said it") && sentence.contains("--features: features vision=1"), "{sentence}");
         let (cfg, _) = run_config_of(&named_old);
         assert!(args_of(&cfg).iter().any(|a| a == "--vision"), "the version does not matter, the engine's word does: {:?}", args_of(&cfg));
@@ -1476,9 +1514,9 @@ mod native_pack_approval {
         let companion = new.model.first().parent().unwrap().join(crate::qwen4::NATIVE_VISION.file_name());
         std::fs::write(&companion, b"a picture shard").unwrap();
         let plan = new.strata.plan(&new.model, &LaunchOptions::default()).unwrap();
-        let sentence = plan.steps.iter().find(|s| s.starts_with("Images are on:")).unwrap_or_else(|| panic!("{:?}", plan.steps));
+        let sentence = plan.steps.iter().find(|s| s.starts_with("Images requested:")).unwrap_or_else(|| panic!("{:?}", plan.steps));
         assert!(
-            sentence.contains("engine 0.1.77") && sentence.contains("reads the pack's picture file") && sentence.contains("the engine said it") && sentence.contains(crate::qwen4::NATIVE_VISION.file_name()),
+            sentence.contains("engine 0.1.77") && sentence.contains("to read the pack's picture file") && sentence.contains("the engine said it") && sentence.contains(crate::qwen4::NATIVE_VISION.file_name()),
             "{sentence}"
         );
         let (cfg, prepared) = run_config_of(&new);
@@ -1495,7 +1533,7 @@ mod native_pack_approval {
             new.strata
                 .launch_notes(&prepared, &crate::hardware::HardwareFacts::default())
                 .iter()
-                .any(|n| n.contains("Images are on") && n.contains(crate::qwen4::NATIVE_VISION.file_name())),
+                .any(|n| n.contains("Images requested") && n.contains(crate::qwen4::NATIVE_VISION.file_name())),
             "the report says the engine reads it"
         );
 

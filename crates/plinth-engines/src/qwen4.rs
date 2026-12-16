@@ -1268,22 +1268,24 @@ impl Gate {
                     warnings.push(format!("llama.cpp's Vulkan build runs on this card; choose {} only if you have its package yourself.", self.engine));
                     return (SupportLevel::Limited, why, warnings);
                 }
-                // The first shipped package whose driver floor the card meets wins; if none meets it, the first one is named
-                // with what it needs, because that build cannot start.
+                // Keep the package preference when a driver can match it. When all shipped
+                // packages are blocked by the known driver, name the least demanding compatible
+                // package rather than telling the user to upgrade past a valid fallback.
                 let driver_ok = |min: Option<(u32, u32)>| -> Option<bool> {
                     let (major, minor) = min?;
                     hw.primary_gpu().and_then(|g| g.driver_at_least(major, minor))
                 };
-                let chosen = shipped.iter().find(|(_, min)| driver_ok(*min) != Some(false)).copied().unwrap_or(shipped[0]);
+                let chosen = shipped.iter().copied().find(|(_, min)| driver_ok(*min) != Some(false))
+                    .unwrap_or_else(|| shipped.iter().copied().min_by_key(|(_, min)| *min).unwrap_or(shipped[0]));
                 let (b, min_driver) = chosen;
                 why.push(format!("{} is {}, and {} ships that {} package.", card, b.label(), self.engine, crate::platform::HostPlatform::host().word()));
                 if let Some((major, minor)) = min_driver {
                     let have = hw.primary_gpu().and_then(|g| g.driver_version.clone());
                     match driver_ok(Some((major, minor))) {
-                        Some(true) => why.push(format!("NVIDIA driver {} is new enough (needs {major}.{minor} or later).", have.unwrap_or_default())),
+                        Some(true) => why.push(format!("NVIDIA driver {} is new enough (needs {major}.{minor:02} or later).", have.unwrap_or_default())),
                         Some(false) => {
                             why.push(format!(
-                                "The NVIDIA driver is {}; the CUDA runtime of {} needs {major}.{minor} or later. Update the driver.",
+                                "The NVIDIA driver is {}; the CUDA runtime of {} needs {major}.{minor:02} or later. Update the driver.",
                                 have.unwrap_or_default(),
                                 self.engine
                             ));
@@ -1637,6 +1639,20 @@ mod tests {
     }
 
     #[test]
+    fn a_blocked_driver_is_told_the_lowest_shipped_fallback_requirement() {
+        let old = nv("RTX 4070", 12_288, (8, 9), "550.00");
+        assert_eq!(STRATA.package(&old), None);
+        let (level, why) = STRATA.check(&old);
+        assert_eq!(level, SupportLevel::Unsupported);
+        let why = why.join(" ");
+        assert!(why.contains("576.02") && !why.contains("580.00"), "{why}");
+        let cuda12 = nv("RTX 4070", 12_288, (8, 9), "576.02");
+        assert_eq!(STRATA.package(&cuda12), Some(Backend::Cuda12));
+        let cuda13 = nv("RTX 4070", 12_288, (8, 9), "580.00");
+        assert_eq!(STRATA.package(&cuda13), Some(Backend::Cuda13));
+    }
+
+    #[test]
     fn only_what_has_no_kernel_is_refused() {
         assert_eq!(BASALT.check(&nv("RTX 5070 Ti", 16_303, (12, 0), "621.40")).0, SupportLevel::Works);
         // an Ada card has no Blackwell kernel: refused, with the card class named
@@ -1648,6 +1664,20 @@ mod tests {
         // video memory is never a refusal: an 8 GB Blackwell card is offered, and the sizes are `fit`'s question
         assert_eq!(BASALT.check(&nv("RTX 5060", 8_187, (12, 0), "621.40")).0, SupportLevel::Works);
         assert_eq!(STRATA.check(&nv("RTX 5070 Ti", 8_187, (12, 0), "621.40")).0, SupportLevel::Works);
+    }
+
+    #[test]
+    fn strata_windows_recognizes_radeon_8065s_as_halo() {
+        use crate::platform::HostPlatform;
+        let gate = &crate::strata::GATE;
+        for name in ["AMD Radeon 8065S Graphics", "AMD Radeon(TM) 8065s", "gfx1151"] {
+            let hw = amd(name);
+            assert_eq!(gate.package_for_platform(&hw, HostPlatform::Windows), Some(Backend::HipRdna3), "{name}");
+            assert_eq!(gate.package_for_platform(&hw, HostPlatform::Linux), None, "{name}");
+        }
+        for name in ["AMD Radeon(TM) Graphics", "AMD Radeon 890M", "gfx1150"] {
+            assert_eq!(gate.package_for_platform(&amd(name), HostPlatform::Windows), None, "{name}");
+        }
     }
 
     #[test]
