@@ -548,7 +548,7 @@ fn extra_notes(
 /// (section 9) — the migration writes no sentinel version and no `build_dir` for a folder that
 /// does not exist, and never invents a fallback build.
 fn engine_ref_for(lib: &Library, engine: EngineId) -> EngineRef {
-    let builds = crate::engine_build::installed_builds(lib, engine);
+    let builds = super::installed_engine_builds(lib, engine);
     if let Some(b) = builds.first() {
         return EngineRef::from_build(b, lib);
     }
@@ -929,7 +929,7 @@ mod tests {
             dir.join("engine.json"),
             serde_json::json!({
                 "engine": "llama_cpp", "version": "b12971", "backend": "cuda12", "commit": null,
-                "mode": "downloaded", "server_exe": "llama-server.exe", "bin_dir": "", "components": {},
+                "mode": "hardlinked", "external_dir": null,
                 "imported_from": null, "created_at": "2026-12-11T00:00:00.000Z"
             })
             .to_string(),

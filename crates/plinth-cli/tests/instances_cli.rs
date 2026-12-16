@@ -130,9 +130,8 @@ impl Rig {
         std::fs::write(
             build.join("engine.json"),
             json!({
-                "engine": "llama_cpp", "version": "b1", "backend": "cpu", "commit": null, "mode": "downloaded",
-                "server_exe": "llama-server.exe", "bin_dir": "", "components": {},
-                "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z"
+                "engine": "llama_cpp", "version": "b1", "backend": "cpu", "commit": null, "mode": "hardlinked",
+                "external_dir": null, "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z"
             })
             .to_string(),
         )

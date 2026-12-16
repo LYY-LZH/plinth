@@ -37,7 +37,7 @@ use plinth_engines::instances::{
 };
 use plinth_engines::library::Library;
 use plinth_engines::manage::{self, ManageError};
-use plinth_engines::{engine_build, model_digest, supervisor, EngineId};
+use plinth_engines::{model_digest, supervisor, EngineId};
 use plinth_runtime::local_peer::PeerError;
 use serde_json::{json, Value};
 
@@ -610,7 +610,7 @@ fn definition_from_model(lib: &Library, a: &CreateArgs) -> Res<Instance> {
     // Section 7: `create` validates that a build is present. A record that names no build could
     // never start (section 9), and section 1.2's all-null triple is what the *migration* writes when
     // it finds none — not something a person asked for here.
-    let Some(build) = engine_build::installed_builds(lib, engine_id).into_iter().next() else {
+    let Some(build) = plinth_engines::instances::installed_engine_builds(lib, engine_id).into_iter().next() else {
         let message = format!(
             "this library has no {} build installed, so nothing could start the instance: install one with `plinth engine install` (or pass --engine with an engine that is installed)",
             engine_id.label()

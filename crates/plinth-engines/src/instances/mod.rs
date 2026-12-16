@@ -79,7 +79,7 @@ use serde_json::Value;
 
 use crate::library::{utc_iso, Library};
 use crate::manage::ManageError;
-use crate::types::{Backend, EngineId, PresetId};
+use crate::types::{Backend, EngineId, InstalledBuild, PresetId};
 
 pub mod launch;
 pub mod migrate;
@@ -135,6 +135,17 @@ fn io_err(path: &Path, e: std::io::Error) -> ManageError {
         Code::SettingsNotSaved,
         format!("cannot use {}: {e}", path.display()),
     )
+}
+
+/// Installed builds in the form an instance can select. llama.cpp keeps its own
+/// install record format and is read by its adapter; the generic multi-file build
+/// record covers the other engines.
+pub fn installed_engine_builds(lib: &Library, engine: EngineId) -> Vec<InstalledBuild> {
+    if engine == EngineId::LlamaCpp {
+        crate::llama_cpp::builds::installed(lib)
+    } else {
+        crate::engine_build::installed_builds(lib, engine)
+    }
 }
 
 // ---------------------------------------------------------------------------
