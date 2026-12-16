@@ -389,7 +389,26 @@ pub fn listed_model_path(root: &Path, repo: &str, revision: Option<&str>, file: 
             return None;
         }
     }
-    Some(prepared_file(absolute))
+    let launch = mixed_import_first_shard(dir_raw, &have, listed).unwrap_or(absolute);
+    Some(prepared_file(launch))
+}
+
+/// Keep a split set together when the same first shard has a library hard link but a later sibling still lives
+/// in the import source. A same-size file is not evidence that it is the selected file.
+fn mixed_import_first_shard(dir: &Path, files: &[FolderFile], first: &FolderFile) -> Option<PathBuf> {
+    let part = plinth_core::shard::parse_shard_name(&first.path)?;
+    if part.index != 1 || !first.absolute.starts_with(dir) {
+        return None;
+    }
+    let mut external = files.iter().filter(|f| !f.absolute.starts_with(dir) &&
+        plinth_core::shard::parse_shard_name(&f.path).is_some_and(|p| p.base == part.base && p.total == part.total && p.index != 1));
+    let sibling = external.next()?;
+    let parent = sibling.absolute.parent()?;
+    if external.any(|other| other.absolute.parent() != Some(parent)) {
+        return None;
+    }
+    let original = parent.join(Path::new(&first.path).file_name()?);
+    same_file::is_same_file(&first.absolute, &original).ok()?.then_some(original)
 }
 
 /// One folder name of the library layout (`models/<owner>/<repo>/<revision>/`): a plain component and nothing else, so a
@@ -490,17 +509,10 @@ pub(super) fn resolve_model_file(root: &Path, repo: &str, revision: Option<&str>
         }
         // A file the import referenced in place (another volume) is not in the folder: its absolute path is the model.
         let mut files = folder_files(&rev_dir);
-        // A split GGUF opens later shards beside the first. If one is still referenced,
-        // use the complete original set instead of handing the engine an isolated first link.
-        for i in 0..files.len() {
-            let f = &files[i];
-            if f.absolute.starts_with(&rev_dir) { continue; }
-            let Some(shard) = plinth_core::shard::parse_shard_name(&f.path) else { continue };
-            let first = format!("{}-00001-of-{:05}.gguf", shard.base, shard.total);
-            let Some(index) = files.iter().position(|p| p.path == first && p.absolute.starts_with(&rev_dir)) else { continue };
-            let original = f.absolute.with_file_name(Path::new(&first).file_name()?);
-            if std::fs::File::open(&original).and_then(|file| file.metadata()).is_ok_and(|m| m.is_file() && m.len() == files[index].size) {
-                files[index].absolute = original;
+        let original_paths: Vec<_> = files.iter().map(|first| mixed_import_first_shard(&rev_dir, &files, first)).collect();
+        for (file, original) in files.iter_mut().zip(original_paths) {
+            if let Some(original) = original {
+                file.absolute = original;
             }
         }
         let pinned = rev_dir.file_name().and_then(|name| name.to_str()).is_some_and(plinth_hub::probe::is_commit);
@@ -1196,6 +1208,21 @@ mod tests {
         let path = find_model_path(&root, &rep.manifest_id, FIRST).unwrap();
         assert_eq!(std::fs::canonicalize(&path).unwrap(), std::fs::canonicalize(src.join(FIRST)).unwrap());
         assert_eq!(std::fs::read(path.with_file_name(LAST)).unwrap(), b"last");
+        let file_id = format!("{}/imported/{FIRST}", rep.manifest_id);
+        let listed = resolve_choice(&root, &rep.manifest_id, None, FIRST, Some(&file_id)).1.unwrap();
+        assert_eq!(listed, path, "Prepare and the exact row's subsequent launch must see the same shard set");
+        assert_eq!(std::fs::read(listed.with_file_name(LAST)).unwrap(), b"last");
+        assert!(resolve_choice(&root, &rep.manifest_id, None, LAST, Some(&file_id)).1.is_none());
+        let local_first = rep.model_dir.join(FIRST);
+        std::fs::remove_file(src.join(FIRST)).unwrap();
+        write(&src.join(FIRST), b"other");
+        assert_eq!(resolve_choice(&root, &rep.manifest_id, None, FIRST, Some(&file_id)).1, Some(local_first.clone()));
+        assert_eq!(find_model_path(&root, &rep.manifest_id, FIRST), Some(local_first.clone()), "a same-size replacement is not the imported shard");
+        std::fs::remove_file(src.join(FIRST)).unwrap();
+        std::fs::hard_link(&local_first, src.join(FIRST)).unwrap();
+        std::fs::remove_file(src.join(LAST)).unwrap();
+        assert_eq!(resolve_choice(&root, &rep.manifest_id, None, FIRST, Some(&file_id)).1, Some(local_first));
+        write(&src.join(LAST), b"last");
         lib.import_folder(&src, &sink).unwrap();
         assert_eq!(find_model_path(&root, &rep.manifest_id, FIRST).unwrap(), rep.model_dir.join(FIRST));
     }
