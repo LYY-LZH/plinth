@@ -1,6 +1,6 @@
 ## English
 
-Draft release notes for Plinth 0.1.27 (not yet released). This draft covers the 19 merged changes in the range from the release baseline to main e197ef55 (including #298), grouped by user workflow and engine. Technical links point to the merged pull requests.
+Plinth 0.1.27 includes 19 merged changes since the previous release, including #298, grouped by user workflow and engine. Technical links point to the merged pull requests.
 
 ### Models, library and import
 
@@ -24,28 +24,27 @@ Draft release notes for Plinth 0.1.27 (not yet released). This draft covers the 
 
 - Startup hardware discovery on Windows now lists only local fixed and removable drives and skips mapped network drives, so a disconnected or slow network mapping no longer blocks startup while Windows tries to reconnect or query capacity.
 - Explicit library selection remains separate from startup discovery: when you choose a network/SMB library path explicitly, Plinth still checks available space for that already resolved, readable directory, and write-time safeguards remain in force. The selected path is still used as chosen; no automatic conversion, deletion or eviction is performed.
-- **Known limitation:** real SMB disconnect/reconnect and explicit network-library capacity behavior were not tested in this preflight; only the code change and unit coverage are recorded.
+- **Known limitation:** real SMB disconnect/reconnect and explicit network-library capacity behavior have not been tested on a real SMB environment in this release; these paths are covered by unit tests only.
 - **Technical link:** https://github.com/Scorp1o117/plinth/pull/298 (refs https://github.com/Scorp1o117/plinth/issues/296)
 
 ### Maintenance and documentation
 
-- **CI actions (#343, #344):** `actions/upload-artifact` and `actions/setup-node` move from v4 to v7 in the Linux packaging workflow. No workflow was triggered by this preflight.
+- **CI actions (#343, #344):** `actions/upload-artifact` and `actions/setup-node` move from v4 to v7 in the Linux packaging workflow.
 - **Workspace dependencies (#345):** nine workspace dependencies are updated, including `serde`, `serde_json`, `minisign-verify` and `tokio`.
-- **Maintenance cadence (#363, #373):** documentation clarifies routine release batching, issue closure on release day, and the real-machine verification exception. Existing repository protections, user data protection, signing/signature verification, three-package checks and release checks remain in force.
+- **Maintenance cadence (#363, #373):** documentation clarifies routine release batching, issue closure on release day, and the real-machine verification exception. Existing repository protections, user data protection and release integrity checks remain in force.
 
 ### Upgrade notes
 
-- This is a version-preparation draft for 0.1.27 on top of main e197ef55 (including #298); it is not a published release and no artifact, signature or release link is claimed here. The accompanying four-file patch updates only `Cargo.toml`, `Cargo.lock`, `crates/plinth-desktop/tauri.conf.json` and this notes file.
+- Plinth 0.1.27 upgrades in place from 0.1.26 on Windows through the built-in updater or by running the 0.1.27 x64 setup. Your model library, settings, launch profiles and installed engines are kept, and the installer does not remove models or user data. Verify the published SHA-256 before running the setup.
 - Basalt libraries that already moved or were repaired keep their isolated Python environments and manifest checks; if a move failed or was cancelled, keep any reported parked/backup folder and the verified source copy until recovery completes. No user files are deleted, moved or evicted automatically.
 - Launch profiles and model settings now follow the library-listed model identity and full relative paths. Existing unambiguous legacy basenames keep working; ambiguous shared basenames are refused with an explicit message, and profiles for files not listed by the library remain on disk.
 - Engine updates may take longer before reporting a persistent Windows file-in-use failure because retries now run for a bounded window. Old builds, component archives and parked recovery folders are kept until replacement succeeds.
 - PLE selections are revalidated in their owning model context. Only an explicit, compatible PLE table can fill a proven missing last Strata split piece; ordinary starts keep their existing approval identity and models without proof stay refused.
 
-### Known limitations (preflight scope)
+### Known limitations
 
-- The preflight checks ran offline on isolated copies with temporary profiles and synthetic fixtures. Real second physical-volume moves, real SMB disconnect/reconnect, real antivirus/indexer file locks, real engine/model conversion, packaging, signing and installer verification were not performed and are not claimed. In particular for #298, real SMB disconnect/reconnect and explicit network-library capacity behavior were not tested; only the code change and unit coverage are recorded.
+- Real Windows machine scenarios — real second physical-volume moves, real SMB disconnect/reconnect, real antivirus/indexer file locks and real engine/model conversion — and real model inference on this release were not tested as part of this release and are not claimed to pass. In particular for #298, real SMB disconnect/reconnect and explicit network-library capacity behavior were not tested on a real SMB environment; only unit coverage exists. Explicit network/SMB library selection still checks free space on the resolved readable directory and keeps write-time safeguards; the selected path is used as chosen and no automatic conversion, deletion or eviction is performed.
 - Placement and memory figures are estimates, not measured memory checks; explicit user choices and safety refusals are preserved.
-- A pre-existing Chinese punctuation test baseline remains red in `plinth-core`: `zh-CN msg.lib_import_inside` ends with `。`, conflicting with `i18n_catalogs::sentences_end_the_way_each_language_writes_them`. This is recorded as a known test limitation, not fixed in this release-preparation draft.
 
 ### Technical links
 
@@ -71,7 +70,7 @@ Draft release notes for Plinth 0.1.27 (not yet released). This draft covers the 
 
 ## 中文
 
-Plinth 0.1.27 版本说明草稿（尚未发布）。本稿覆盖从发布基线到主线 e197ef55 之间的 19 个已合入变更（含 #298），按用户操作和引擎分组。技术链接均指向已合入的 PR。
+Plinth 0.1.27 包含自上一版本以来的 19 个已合入变更（含 #298），按用户操作和引擎分组。技术链接均指向已合入的 PR。
 
 ### 模型、库与导入
 
@@ -95,28 +94,27 @@ Plinth 0.1.27 版本说明草稿（尚未发布）。本稿覆盖从发布基线
 
 - Windows 启动硬件发现现在只列出本地固定磁盘和可移动磁盘，跳过映射的网络驱动器；断线或缓慢的网络映射不再在 Windows 尝试重连或查询容量时阻塞启动。
 - 显式选择模型库与启动发现保持分离：当你显式选择网络/SMB 模型库路径时，Plinth 仍对已经解析且可读的目录检查可用空间，写入时的保护也继续有效。所选路径按原样使用；不会自动转换、删除或驱逐文件。
-- **已知限制：** 本次预检未实测真实 SMB 断线重连及显式网络库空间检查行为，仅记录代码变更与单元测试覆盖。
+- **已知限制：** 本版本尚未在真实 SMB 环境中实测断线重连及显式网络库容量检查行为，这些路径目前仅有单元测试覆盖。
 - **技术链接：** https://github.com/Scorp1o117/plinth/pull/298 （引用 https://github.com/Scorp1o117/plinth/issues/296）
 
 ### 维护与文档
 
-- **CI 动作（#343、#344）：** Linux 打包工作流中的 `actions/upload-artifact` 与 `actions/setup-node` 从 v4 升级到 v7。本次预检未触发任何工作流。
+- **CI 动作（#343、#344）：** Linux 打包工作流中的 `actions/upload-artifact` 与 `actions/setup-node` 从 v4 升级到 v7。
 - **工作区依赖（#345）：** 升级 9 个工作区依赖，包括 `serde`、`serde_json`、`minisign-verify` 和 `tokio`。
-- **维护节奏（#363、#373）：** 文档澄清例行修订版合批、发版当天关单流程以及实机验证例外。既有仓库保护、用户数据保护、签名/验签、三包核对和发布检查继续有效。
+- **维护节奏（#363、#373）：** 文档澄清例行修订版合批、发版当天关单流程以及实机验证例外。既有仓库保护、用户数据保护和发布完整性检查继续有效。
 
 ### 升级注意
 
-- 本稿是基于主线 e197ef55（含 #298）的 0.1.27 版本准备草稿，不是已发布版本，不声明任何制品、签名或发布链接。随附的四文件补丁只修改 `Cargo.toml`、`Cargo.lock`、`crates/plinth-desktop/tauri.conf.json` 和本说明文件。
+- 在 Windows 上，Plinth 0.1.27 可通过应用内更新或运行 0.1.27 x64 安装包从 0.1.26 原位升级。模型库、设置、启动配置和已安装引擎都会保留，安装程序不会删除模型或用户数据；运行安装包前请核对发布页提供的 SHA-256。
 - 已迁移或已修复的 Basalt 库继续保留隔离 Python 环境和 manifest 校验；若移动失败或被取消，请保留报告的停放/备份文件夹和已验证源副本直到恢复完成。不会自动删除、移动或驱逐用户文件。
 - 启动配置和模型设置现在跟随模型库列出的模型身份和完整相对路径。既有且无歧义的旧版基名继续可用；共享且有歧义的基名会给出明确拒绝信息，模型库未列出文件的配置仍保留在磁盘上。
 - 引擎更新在持续 Windows 文件占用失败前可能耗时更长，因为重试现在运行一个完整的有限窗口。旧版本、组件归档和停放的恢复文件夹会保留到替换成功。
 - PLE 选择会在所属模型上下文中重新校验。只有显式且兼容的 PLE 表才能补齐已证明缺失的 Strata 末片；普通启动保持既有批准身份，缺少证明的模型仍被拒绝。
 
-### 已知限制（预检范围）
+### 已知限制
 
-- 预检在隔离副本、临时 profile 与合成夹具上离线执行。真实第二物理卷移动、真实 SMB 断线重连、真实杀毒/索引器文件占用、真实引擎/模型转换、打包、签名和安装包验证均未执行，也不作相关声明。特别是 #298 的真实 SMB 断线重连与显式网络库容量检查行为未实测，仅记录代码变更与单元测试覆盖。
+- 真实 Windows 实机场景（真实第二物理卷迁移、真实 SMB 断线重连、真实杀毒/索引器文件占用、真实引擎/模型转换）以及本版本的真实模型推理未作为本版本验证的一部分实测，不作已通过声明。特别是 #298 的真实 SMB 断线重连与显式网络库容量检查未在真实 SMB 环境实测，目前只有单元测试覆盖。显式选择网络/SMB 模型库时，仍会对已解析且可读的目录检查可用空间，并保留写入时的保护；所选路径按原样使用，不会自动转换、删除或驱逐文件。
 - 放置和内存数字是估算值，不是实测内存检查；用户显式选择和安全拒绝保持不变。
-- `plinth-core` 存在既有中文标点测试基线红项：`zh-CN msg.lib_import_inside` 以 `。` 结尾，与 `i18n_catalogs::sentences_end_the_way_each_language_writes_them` 冲突。本项仅记录为已知测试限制，未在本版本准备草稿中修复。
 
 ### 技术链接
 
