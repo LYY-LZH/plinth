@@ -253,6 +253,14 @@ pub struct UpdateOptions {
     pub prune_old: bool,
     /// For the proof only: the start-up test of an update of Strata, PolyStrata or Basalt is made to fail.
     pub test_fail_smoke: bool,
+    /// For the proof only: the Strata companion repair stops after rewriting engine.json and before rewriting the
+    /// install manifest, leaving its recovered journal in place exactly as a process exit between the two writes would.
+    #[doc(hidden)]
+    pub test_interrupt_repair_before_manifest: bool,
+    /// For the proof only: the Strata companion repair stops after rewriting derived-identity.json and before replacing
+    /// engine.json, leaving its recovered journal in place exactly as a process exit between the two writes would.
+    #[doc(hidden)]
+    pub test_interrupt_repair_before_engine_json: bool,
 }
 
 impl Default for UpdateOptions {
@@ -267,6 +275,8 @@ impl Default for UpdateOptions {
             smoke_timeout: Duration::from_secs(180),
             prune_old: true,
             test_fail_smoke: false,
+            test_interrupt_repair_before_manifest: false,
+            test_interrupt_repair_before_engine_json: false,
         }
     }
 }
