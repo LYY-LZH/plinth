@@ -29,6 +29,7 @@
 pub mod admin;
 pub mod admin_settings;
 mod audio;
+pub use audio::{AudioKind, AudioStart};
 mod chat;
 pub mod anthropic;
 pub mod security;
@@ -286,7 +287,7 @@ struct GwState {
     log: Mutex<Option<File>>,
     mode: AtomicU8,
     http: reqwest::Client,
-    audio: RwLock<Option<Arc<audio::AudioHosts>>>,
+    audio: RwLock<audio::AudioHosts>,
     seq: AtomicU64,
     started: Instant,
     /// Where the gateway listens now (changes with [Gateway::rebind]).
@@ -485,6 +486,7 @@ struct Serving {
 }
 
 pub struct Gateway {
+    audio_slots: [audio::Slot; 2],
     state: Arc<GwState>,
     app: Router,
     serving: Mutex<Serving>,
@@ -550,7 +552,7 @@ impl Gateway {
             chat_generation: AtomicU64::new(0),
             log: Mutex::new(None),
             mode: AtomicU8::new(cfg.messages_mode as u8),
-            audio: RwLock::new(None),
+            audio: RwLock::new(Default::default()),
             http: crate::download::http_client_builder()
                 .connect_timeout(Duration::from_secs(5))
                 .no_proxy()
@@ -590,7 +592,7 @@ impl Gateway {
         }
         let app = Router::new().fallback(handle).with_state(state.clone());
         let serving = spawn_serving(listener, app.clone())?;
-        let gw = Self { state, app, serving: Mutex::new(serving), draining: Mutex::new(Vec::new()), rebinding: tokio::sync::Mutex::new(()), closed: AtomicBool::new(false), bind_fault: Mutex::new(None) };
+        let gw = Self { audio_slots: Default::default(), state, app, serving: Mutex::new(serving), draining: Mutex::new(Vec::new()), rebinding: tokio::sync::Mutex::new(()), closed: AtomicBool::new(false), bind_fault: Mutex::new(None) };
         gw.set_access_log(cfg.access_log.as_deref())?;
         Ok(gw)
     }
@@ -961,7 +963,7 @@ impl Gateway {
     }
 
     pub async fn shutdown(self) {
-        let Gateway { serving, draining, .. } = self;
+        let Gateway { serving, draining, audio_slots, .. } = self;
         let Serving { stop, task, .. } = serving.into_inner().unwrap();
         if let Some(tx) = stop {
             let _ = tx.send(());
@@ -972,6 +974,11 @@ impl Gateway {
         for mut t in tasks {
             if tokio::time::timeout(Duration::from_secs(3), &mut t).await.is_err() {
                 t.abort();
+            }
+        }
+        for slot in audio_slots {
+            if let Err(e) = slot.stop().await {
+                eprintln!("plinth: {e}");
             }
         }
     }
@@ -1801,9 +1808,9 @@ async fn route(
     }
     // Explicit audio hosts share the inference guards above, independently of text routing.
     if method == Method::POST && matches!(path, "/v1/audio/transcriptions" | "/v1/audio/speech") {
-        let audio = st.audio.read().unwrap().clone();
-        if let Some(hosts) = audio {
-            return hosts.forward(g, path, headers, body, max_body).await;
+        let audio = st.audio.read().unwrap().route(path);
+        if let Some(route) = audio {
+            return audio::forward(route, g, path, headers, body, max_body).await;
         }
     }
     // Multi-backend mode (docs/instances-v1.md section 4): everything below `/i/<alias>/...`
