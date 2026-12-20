@@ -7,6 +7,7 @@ use crate::{
 use plinth_core::hash::{sha256_bytes, sha256_file};
 use std::{fs, path::Path};
 
+mod binding;
 mod registered;
 
 struct Fixture {

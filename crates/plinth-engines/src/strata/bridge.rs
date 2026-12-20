@@ -204,6 +204,24 @@ fn inside(root: &Path, path: &Path) -> Result<String> {
     Ok(rel.to_str().ok_or("invalid path")?.replace('\\', "/"))
 }
 
+// An explicit Off keeps the saved reference dormant. Reject inconsistent
+// host options before resolving, locking or hashing that file.
+fn active_draft<'a>(inst: &'a Instance, opts: &LaunchOptions) -> Result<Option<&'a str>> {
+    let Some(id) = inst.launch.draft_model.as_deref() else {
+        return Ok(None);
+    };
+    let requested = crate::manage::instance_options(inst).map_err(|e| e.message)?;
+    let mode = opts.tuning.drafting;
+    let active = mode != Some(types::Drafting::Off);
+    if (requested.tuning.drafting.is_some() && requested.tuning.drafting != mode)
+        || active != opts.draft_model.is_some()
+        || (active && inst.launch.draft_unbound)
+    {
+        return Err("The selected Strata drafter binding changed. Review again.".into());
+    }
+    Ok(active.then_some(id))
+}
+
 fn check_build(
     lib: &Library,
     b: &InstalledBuild,
@@ -332,6 +350,7 @@ impl Request {
                 .unwrap_or_else(|| inst.alias.clone())
         });
         opts.tuning.validate().map_err(detail)?;
+        let active_draft_id = active_draft(inst, opts)?;
         let resolved = EngineRef::from_build(&b, lib);
         if !inst.engine.follow_active
             && (inst.engine.build_dir != resolved.build_dir
@@ -569,6 +588,30 @@ impl Request {
             .iter()
             .map(&mut stamp)
             .collect::<Result<Vec<_>>>()?;
+        if let Some(id) = active_draft_id {
+            // A cache hit cannot prove that the selected drafter still matches
+            // the host's review. Use the full hash captured under the locks.
+            let changed = "The locked Strata drafter binding changed. Review again.";
+            let ([bound], [actual]) = (inst.launch.draft_files.as_slice(), draft.as_slice()) else {
+                return Err(changed.into());
+            };
+            let selected = crate::modelmeta::resolve_draft_file(lib, id)?;
+            let recorded = Path::new(&bound.path);
+            let same_path = selected == recorded
+                || selected
+                    .canonicalize()
+                    .ok()
+                    .zip(recorded.canonicalize().ok())
+                    .is_some_and(|(a, b)| a == b);
+            if !same_path
+                || opts.draft_model.as_ref() != Some(&selected)
+                || actual.path != id
+                || actual.size_bytes != bound.size_bytes
+                || actual.sha256 != bound.sha256
+            {
+                return Err(changed.into());
+            }
+        }
         let vision = match (&opts.mmproj, vision_path.as_ref()) {
             (None, p) => Vision::Auto(p.map(&mut stamp).transpose()?),
             (Some(MmprojChoice::Off), None) => Vision::Off,
