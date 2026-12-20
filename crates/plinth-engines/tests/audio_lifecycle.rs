@@ -13,7 +13,7 @@ use plinth_engines::{
     },
     gateway::{
         AudioKind::{self, Speech, Transcriptions},
-        Gateway, GatewayConfig,
+        AudioHostControl, Gateway, GatewayConfig,
     },
     hardware::HardwareFacts,
     library::Library,
@@ -161,6 +161,15 @@ async fn start(
     dir: &Path,
     kind: AudioKind,
 ) -> plinth_engines::Result<InstanceView> {
+    start_control(&mut gw.audio_host_control(kind), ports, dir, kind).await
+}
+
+async fn start_control(
+    control: &mut AudioHostControl,
+    ports: &Arc<PortRegistry>,
+    dir: &Path,
+    kind: AudioKind,
+) -> plinth_engines::Result<InstanceView> {
     std::fs::create_dir_all(dir).unwrap();
     let engine = Fixture(
         FakeEngine::new(std::env::current_exe().unwrap()),
@@ -202,8 +211,8 @@ async fn start(
     let mut request = LaunchRequest::new(Arc::new(engine), &prepared, &preset, &hw, locks, "fake");
     request.poll_interval = Some(Duration::from_millis(20));
     request.ready_timeout = Some(WAIT);
-    let started = gw
-        .start_audio_host(kind, Library::new(dir.join("lib")), ports.clone(), request)
+    let started = control
+        .start(Library::new(dir.join("lib")), ports.clone(), request)
         .await?;
     assert_eq!(started.warnings.len(), if kind == Speech { 2 } else { 0 });
     Ok(started.view)
@@ -503,4 +512,214 @@ async fn mapped_loopback_requires_the_exact_accepted_connection() {
     assert_eq!(response.text().await.unwrap(), "mapped");
     server.abort();
     gw.shutdown().await;
+}
+
+#[tokio::test]
+async fn detached_audio_loading_does_not_hold_the_desktop_slot() {
+    let (gw, ports, tmp) = setup().await;
+    start(&gw, &ports, &tmp.path().join("asr"), Transcriptions).await.unwrap();
+    let slot = tokio::sync::Mutex::new(gw);
+    let dir = tmp.path().join("tts");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("loading"), b"").unwrap();
+    let mut control = slot.lock().await.audio_host_control(Speech);
+    let mut pending = Box::pin(start_control(&mut control, &ports, &dir, Speech));
+    tokio::select! {
+        r = &mut pending => panic!("published while loading: {r:?}"),
+        _ = until(|| dir.join("started").exists()) => {}
+    }
+    let (stop, sibling) = {
+        let gw = slot.try_lock().expect("status must not queue behind readiness");
+        assert!(gw.audio_status().transcriptions.ready);
+        assert!(!gw.audio_status().speech.ready);
+        (gw.audio_host_control(Speech), send(&gw, ASR))
+    };
+    assert_eq!(sibling.send().await.unwrap().status(), 200);
+    let (result, stopped) = timeout(Duration::from_secs(3), async {
+        tokio::join!(pending, stop.stop())
+    }).await.unwrap();
+    stopped.unwrap();
+    assert!(result.unwrap_err().to_string().contains("cancelled"));
+    assert_eq!(ports.len(), 1);
+    assert!(!slot.lock().await.audio_status().speech.ready);
+    drop(slot);
+    until(|| ports.is_empty()).await;
+}
+
+#[tokio::test]
+async fn detached_audio_cannot_cross_stop_or_gateway_generation() {
+    let (gw, ports, tmp) = setup().await;
+    let mut stale = gw.audio_host_control(Speech);
+    gw.stop_audio_host(Speech).await.unwrap();
+    assert!(start_control(&mut stale, &ports, tmp.path(), Speech).await.is_err());
+    assert!(!tmp.path().join("started").exists());
+    let mut first = gw.audio_host_control(Speech);
+    start_control(&mut first, &ports, tmp.path(), Speech).await.unwrap();
+    assert!(first.published_on(&gw));
+    let (next, other_ports, other) = setup().await;
+    start(&next, &other_ports, other.path(), Speech).await.unwrap();
+    assert!(!first.published_on(&next));
+    drop(gw);
+    until(|| ports.is_empty()).await;
+    assert!(first.stop().await.is_err());
+    assert_eq!(send(&next, TTS).send().await.unwrap().status(), 200);
+    next.shutdown().await;
+    assert!(other_ports.is_empty());
+}
+
+#[tokio::test]
+async fn library_switch_requires_explicit_managed_stop_and_protects_successor() {
+    let (gw, ports, tmp) = setup().await;
+    let old = tmp.path().join("old");
+    let new = tmp.path().join("new");
+    std::fs::create_dir(&old).unwrap();
+    std::fs::write(old.join("user"), b"unchanged").unwrap();
+    std::fs::write(old.join("loading"), b"").unwrap();
+    let mut pending = Box::pin(start(&gw, &ports, &old, Speech));
+    tokio::select! {
+        r = &mut pending => panic!("early launch: {r:?}"),
+        _ = until(|| old.join("started").exists()) => {}
+    }
+    assert!(gw.managed_audio_busy());
+    std::fs::remove_file(old.join("loading")).unwrap();
+    pending.await.unwrap();
+    let old_stop = gw.audio_host_control(Speech);
+    assert!(gw.managed_audio_busy());
+    old_stop.stop().await.unwrap();
+    assert!(!gw.managed_audio_busy());
+    assert_eq!(send(&gw, TTS).send().await.unwrap().status(), 404);
+    start(&gw, &ports, &new, Speech).await.unwrap();
+    assert!(old_stop.stop().await.is_err());
+    assert_eq!(send(&gw, TTS).send().await.unwrap().status(), 200);
+    assert!(new.join("received").exists());
+    assert!(!old.join("received").exists());
+    assert_eq!(std::fs::read(old.join("user")).unwrap(), b"unchanged");
+    gw.shutdown().await;
+    assert!(ports.is_empty());
+}
+
+#[tokio::test]
+async fn confirmation_after_rebind_tracks_the_published_runner() {
+    for (kind, path, sibling, other) in [
+        (Speech, TTS, Transcriptions, ASR),
+        (Transcriptions, ASR, Speech, TTS),
+    ] {
+        let (gw, ports, tmp) = setup().await;
+        let old = tmp.path().join("old");
+        let new = tmp.path().join("new");
+        start(&gw, &ports, &tmp.path().join("sibling"), sibling).await.unwrap();
+        let mut launch = gw.audio_host_control(kind);
+        start_control(&mut launch, &ports, &old, kind).await.unwrap();
+        // Exact desktop gap: publication finished, but app.slot is still held
+        // by the rebind. Confirm only after the new listener is installed.
+        let before = gw.addr();
+        gw.rebind("127.0.0.1:0".parse().unwrap(), Default::default()).await.unwrap();
+        assert_ne!(before, gw.addr());
+        let confirmed = launch.published_on(&gw);
+        assert_eq!(send(&gw, path).send().await.unwrap().status(), 200);
+        let bytes = std::fs::metadata(old.join("received")).unwrap().len();
+        assert!(confirmed, "desktop rejected a live publication that served {bytes} bytes");
+        assert_eq!(send(&gw, other).send().await.unwrap().status(), 200);
+
+        gw.stop_audio_host(kind).await.unwrap();
+        assert!(!launch.published_on(&gw));
+        start(&gw, &ports, &new, kind).await.unwrap();
+        assert!(!launch.published_on(&gw));
+        assert!(launch.stop().await.is_err());
+        assert_eq!(send(&gw, path).send().await.unwrap().status(), 200);
+        assert!(new.join("received").exists());
+        assert_eq!(std::fs::metadata(old.join("received")).unwrap().len(), bytes);
+        assert_eq!(send(&gw, other).send().await.unwrap().status(), 200);
+        gw.shutdown().await;
+        assert!(ports.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn confirmation_rebind_before_publication_cancels_the_old_launch() {
+    for (kind, path) in [(Speech, TTS), (Transcriptions, ASR)] {
+        let (gw, ports, tmp) = setup().await;
+        let old = tmp.path().join("loading");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("loading"), b"").unwrap();
+        let mut launch = gw.audio_host_control(kind);
+        let mut pending = Box::pin(start_control(&mut launch, &ports, &old, kind));
+        tokio::select! {
+            result = &mut pending => panic!("unexpected publication: {result:?}"),
+            _ = until(|| old.join("started").exists()) => {}
+        }
+        gw.rebind("127.0.0.1:0".parse().unwrap(), Default::default()).await.unwrap();
+        assert!(pending.await.unwrap_err().to_string().contains("cancelled"));
+        assert!(ports.is_empty());
+        assert!(!launch.published_on(&gw));
+        assert_eq!(send(&gw, path).send().await.unwrap().status(), 404);
+        let new = tmp.path().join("new");
+        start(&gw, &ports, &new, kind).await.unwrap();
+        assert!(launch.stop().await.is_err());
+        assert_eq!(send(&gw, path).send().await.unwrap().status(), 200);
+        assert!(new.join("received").exists());
+        assert!(!old.join("received").exists());
+        gw.shutdown().await;
+        assert!(ports.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn confirmation_late_stop_cannot_revoke_a_successor_after_natural_exit() {
+    let (gw, ports, tmp) = setup().await;
+    let old = tmp.path().join("old");
+    let mut launch = gw.audio_host_control(Speech);
+    start_control(&mut launch, &ports, &old, Speech).await.unwrap();
+    let delayed = gw.audio_host_control(Speech);
+    for flag in ["release", "crash"] {
+        std::fs::write(old.join(flag), b"").unwrap();
+    }
+    until(|| ports.is_empty() && !gw.audio_route_configured(Speech)).await;
+    let new = tmp.path().join("new");
+    start(&gw, &ports, &new, Speech).await.unwrap();
+    assert!(!launch.published_on(&gw));
+    assert!(delayed.stop().await.is_err(), "stale stop took ownership of a successor");
+    assert!(launch.stop().await.is_err());
+    assert_eq!(send(&gw, TTS).send().await.unwrap().status(), 200);
+    assert!(!old.join("received").exists());
+    gw.shutdown().await;
+    assert!(ports.is_empty());
+}
+
+#[tokio::test]
+async fn closed_listener_keeps_stop_available_through_pending_cleanup() {
+    for (kind, path, sibling) in [(Speech, TTS, Transcriptions), (Transcriptions, ASR, Speech)] {
+        let (gw, ports, tmp) = setup().await;
+        let dir = tmp.path().join("host");
+        start(&gw, &ports, &dir, kind).await.unwrap();
+        assert!(gw.managed_audio_owned(kind));
+        assert!(!gw.managed_audio_owned(sibling));
+        let addr = "127.0.0.1:0".parse().unwrap();
+        gw.fail_binding_for_tests(Some(addr));
+        assert!(gw.rebind(addr, Default::default()).await.is_err());
+        gw.close_listener();
+        assert!(!gw.is_listening());
+        assert!(gw.managed_audio_owned(kind));
+        assert!(gw.managed_audio_busy());
+
+        // Drop the stop after detach, before the current-thread watcher runs.
+        let stale = gw.audio_host_control(kind);
+        let mut first = Box::pin(gw.stop_audio_host(kind));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        drop(first);
+        assert!(stale.stop().await.is_err());
+        assert!(!gw.audio_route_configured(kind));
+        assert!(gw.managed_audio_owned(kind));
+        assert!(gw.managed_audio_busy());
+        gw.audio_host_control(kind).stop().await.unwrap();
+        assert!(!gw.managed_audio_owned(kind));
+        assert!(!gw.managed_audio_busy());
+        assert!(ports.is_empty());
+
+        gw.fail_binding_for_tests(None);
+        gw.rebind(addr, Default::default()).await.unwrap();
+        assert_eq!(send(&gw, path).send().await.unwrap().status(), 404);
+        assert!(!dir.join("received").exists());
+        gw.shutdown().await;
+    }
 }

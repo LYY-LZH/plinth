@@ -344,6 +344,11 @@ pub struct App {
     pub ui: Mutex<Value>,
     pub hw: Mutex<Option<Arc<HardwareProfile>>>,
     pub slot: tokio::sync::Mutex<Slot>,
+    /// Shared by launches from selection through publication. Root changes
+    /// take exclusive access through commit, rollback or the background move.
+    pub audio_library: Arc<tokio::sync::RwLock<()>>,
+    /// Port reservations shared by every explicitly selected managed audio host of this app.
+    pub audio_ports: Arc<plinth_engines::port::PortRegistry>,
     pub gateway_error: Mutex<Option<Coded>>,
     pub gateway_addr: Mutex<String>,
     pub instance: Mutex<Instance>,
@@ -910,6 +915,8 @@ impl App {
             ui: Mutex::new(super::settings::load_ui(&dir.join("desktop-ui.json"))),
             hw: Mutex::new(None),
             slot: tokio::sync::Mutex::new(Slot::Empty),
+            audio_library: Default::default(),
+            audio_ports: Arc::new(plinth_engines::port::PortRegistry::new()),
             gateway_error: Mutex::new(None),
             gateway_addr: Mutex::new(String::new()),
             instance: Mutex::new(Instance::stopped()),

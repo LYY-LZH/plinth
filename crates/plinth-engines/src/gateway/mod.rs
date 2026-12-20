@@ -29,7 +29,9 @@
 pub mod admin;
 pub mod admin_settings;
 mod audio;
-pub use audio::{AudioKind, AudioStart};
+mod audio_status;
+pub use audio::{AudioHostControl, AudioKind, AudioStart};
+pub use audio_status::{AudioRouteStatus, AudioStatus};
 mod chat;
 pub mod anthropic;
 pub mod security;
@@ -779,6 +781,7 @@ impl Gateway {
             d.retain(|h| !h.is_finished());
             d.push(old.task);
         }
+        self.invalidate_audio_starts();
         *self.state.listen.write().unwrap() = new_addr;
         if !stricter_first {
             self.state.replace_security(new_security);
@@ -791,8 +794,15 @@ impl Gateway {
         Ok(new_addr)
     }
 
+    fn invalidate_audio_starts(&self) {
+        for slot in &self.audio_slots {
+            slot.invalidate();
+        }
+    }
+
     /// Tells the current accept loop to stop taking connections (it keeps serving open requests).
     fn stop_current(&self) {
+        self.invalidate_audio_starts();
         let mut s = self.serving.lock().unwrap();
         if let Some(tx) = s.stop.take() {
             let _ = tx.send(());
@@ -963,6 +973,8 @@ impl Gateway {
     }
 
     pub async fn shutdown(self) {
+        // Invalidate detached launches before waiting for HTTP drains.
+        self.invalidate_audio_starts();
         let Gateway { serving, draining, audio_slots, .. } = self;
         let Serving { stop, task, .. } = serving.into_inner().unwrap();
         if let Some(tx) = stop {
