@@ -50,6 +50,7 @@ struct FakeState {
     refuse_warmup: Option<String>,
     started: Instant,
     in_flight: AtomicU64,
+    chat_bytes: AtomicU64,
 }
 
 impl FakeState {
@@ -74,6 +75,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut audio_text = "fake transcript".to_string();
     let mut refuse_warmup: Option<String> = None;
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Test doubles also stand in for PolyStrata's control Python and engine executable:
+    // the trusted tokenizer preparation step writes its tiny artifact here, and the update
+    // start-up test asks `--version` / `--help` without starting a server.
+    if let Some(out) = args.iter().position(|a| a == "--out").and_then(|i| args.get(i + 1)) {
+        let dir = std::path::PathBuf::from(out).join("tokenizer");
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("tokenizer.json"), b"{}")?;
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--help") {
+        println!("usage: strata-poly --model FILE.gguf (--serve | --tokens ID,ID,...)");
+        std::process::exit(2);
+    }
+    if args.iter().any(|a| a == "--version") {
+        let version = std::env::current_exe().ok()
+            .and_then(|p| p.parent().map(|d| d.join("version.txt")))
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_else(|| "0.0.0".into());
+        println!("plinth_fake_engine {}", version.trim());
+        return Ok(());
+    }
     let mut i = 0;
     while i < args.len() {
         if args[i] == "--" {
@@ -139,6 +161,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(2);
         }
     };
+    // A private control-Python fixture can count real child starts and hold a
+    // specific launch before /health. Help, version and tokenizer probes don't count.
+    let exe = std::env::current_exe()?;
+    let starts = exe.with_file_name("plinth-test-starts");
+    if starts.is_file() {
+        use std::io::{Read, Write};
+        writeln!(std::fs::OpenOptions::new().append(true).open(&starts)?, "{}", std::process::id())?;
+        let gate = starts.with_extension("gate");
+        if gate.is_file() {
+            let control: u16 = std::fs::read_to_string(gate)?.parse()?;
+            let mut socket = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, control))?;
+            socket.set_read_timeout(Some(Duration::from_secs(20)))?;
+            let mut action = [0];
+            socket.read_exact(&mut action)?;
+            if action[0] == b'F' {
+                eprintln!("fixture replacement launch failed");
+                std::process::exit(73);
+            }
+        }
+    }
     let listener = match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
         Ok(l) => l,
         Err(e) => {
@@ -157,6 +199,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         refuse_warmup,
         started: Instant::now(),
         in_flight: AtomicU64::new(0),
+        chat_bytes: AtomicU64::new(0),
     });
     let app = Router::new()
         .route("/health", get(health))
@@ -195,7 +238,7 @@ fn json_response(status: StatusCode, body: &Value) -> Response {
 
 async fn health(State(st): State<Arc<FakeState>>) -> Response {
     if st.healthy_now() {
-        json_response(StatusCode::OK, &json!({"status": "ok", "engine": "fake"}))
+        json_response(StatusCode::OK, &json!({"status": "ok", "engine": "fake", "chat_bytes": st.chat_bytes.load(Ordering::SeqCst)}))
     } else if st.mode == Mode::Unhealthy {
         json_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -217,6 +260,7 @@ async fn models(State(st): State<Arc<FakeState>>) -> Response {
 }
 
 async fn chat(State(st): State<Arc<FakeState>>, body: Bytes) -> Response {
+    st.chat_bytes.fetch_add(body.len() as u64, Ordering::SeqCst);
     if let Some(reason) = &st.refuse_warmup {
         return json_response(
             StatusCode::SERVICE_UNAVAILABLE,

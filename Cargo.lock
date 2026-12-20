@@ -3141,6 +3141,7 @@ dependencies = [
 name = "plinth-desktop"
 version = "0.1.11"
 dependencies = [
+ "flate2",
  "fs4",
  "futures-util",
  "libc",
@@ -3156,6 +3157,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tar",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

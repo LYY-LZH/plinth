@@ -2487,6 +2487,7 @@ async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engine
 
 #[cfg(test)]
 mod tests {
+    mod poly_workbench;
     use super::*;
     use crate::real::{instances, settings};
     use plinth_core::msg::HasCode as _;
@@ -3063,6 +3064,7 @@ mod tests {
                     locks,
                     ready_timeout: Some(Duration::from_secs(20)),
                     poll_interval: Some(Duration::from_millis(25)),
+                    content: None,
                 })
             })
         }
@@ -3709,7 +3711,11 @@ mod tests {
         })).unwrap()).unwrap();
         let data = t.path().join("data");
         std::fs::create_dir_all(&data).unwrap();
-        let gw = plinth_engines::gateway::Gateway::start(plinth_engines::gateway::GatewayConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).await.unwrap();
+        let gw = plinth_engines::gateway::Gateway::start(plinth_engines::gateway::GatewayConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            local_token: crate::real::hub::local_token(),
+            ..Default::default()
+        }).await.unwrap();
         let inst = Arc::new(crate::real::instances::Instances::build(&lib, Some(&gw), Arc::new(RealChildLauncher { lib: lib.clone() }), &data, true).unwrap());
         assert!(inst.routing, "the gateway is attached for multi-instance routing");
         let host = Arc::new(plinth_engines::host::EngineHost::new(lib.clone(), gw));

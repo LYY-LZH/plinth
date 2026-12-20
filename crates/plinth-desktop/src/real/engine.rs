@@ -863,20 +863,29 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
     if !old_serving {
         set_instance(app, handle, |i| i.message = Some(Coded::new(Code::InstLoading)));
     }
-    // Only a successfully attached, explicitly routed host owns session routes. Q4
-    // conversions, opaque approvals and rows without a verified id keep the host path.
+    // Only a successfully attached, explicitly routed host owns session routes.
+    // PolyStrata rechecks its own approval and requires an already prepared tokenizer.
     let mut adoption = None;
-    let routed = if let (Some(adapter), None) = (llama, approved.as_ref()) {
+    let route = match (llama, q4) {
+        (Some(adapter), None) if approved.is_none() => Some(workbench::Route::Llama(adapter)),
+        (None, Some(EngineId::Polystrata)) => Some(workbench::Route::Polystrata(adapter_dyn.clone(), approved.clone())),
+        _ => None,
+    };
+    let routed = if let Some(route) = route {
         match (super::instances::layer(app).ok(), model_id.as_ref()) {
             (Some(layer), Some(id)) if layer.routing && layer.lock.is_some()
                 && same_host_root(layer.library.root(), &root) => {
                 let req = workbench::Request {
-                    adapter, library: lib.clone(), id: id.clone(), model: model.clone(),
+                    route, library: lib.clone(), id: id.clone(), model: model.clone(),
                     opts: opts.clone(), preset: preset_id, profile: profile_used.clone(),
                     hw: facts.clone(), shards: parsed_shards.clone(),
                 };
-                workbench::start(app, req, &host, layer, None, || Ok(resolve_options()? == initial))
-                    .await.map_err(|u| fail_with(u, offer.clone()))?
+                let outcome = workbench::start(app, req, &host, layer, None, || Ok(resolve_options()? == initial))
+                    .await.map_err(|u| fail_with(u, offer.clone()))?;
+                if outcome.is_none() && q4 == Some(EngineId::Polystrata) {
+                    return Err(fail(ui(Code::InstanceInvalid, &[("detail", json!("could not verify the selected PolyStrata launch"))], &[])));
+                }
+                outcome
             }
             _ => None,
         }
@@ -913,7 +922,11 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
     };
     let pid = rep.status.pid.unwrap_or(0);
     let ram = tokio::task::spawn_blocking(move || proc_mem_mb(pid)).await.unwrap_or(0);
-    let ctx = ["-c", "--max-ctx", "--max-context", "--max_context"].iter().find_map(|f| arg_after(&rep.spec.args, f)).and_then(|c| c.parse().ok()).unwrap_or(0);
+    let ctx = if adoption.is_some() && rep.spec.engine == EngineId::Polystrata {
+        plinth_engines::polystrata::bridge::workbench_context(&rep.spec.files).unwrap_or_default()
+    } else {
+        ["-c", "--max-ctx", "--max-context", "--max_context"].iter().find_map(|f| arg_after(&rep.spec.args, f)).and_then(|c| c.parse().ok()).unwrap_or(0)
+    };
     // Commit the complete successor identity in one page write, after the host published it and
     // before any old adopted callback can clear the page. A monitor takeover that landed during
     // the start is replaced here; later monitor events see this exact instance id as UI-owned.
@@ -941,6 +954,7 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
         fallback: None,
         owner: Owner::Ui,
         instance_id: rep.status.id.clone(),
+        stop_retry: None,
         // What the engine was really given: the host resolved an automatic projector to the
         // effective file (or Off), so the page and the chat's vision check do not re-pair a
         // different row or lose a pinned revision's projector.
@@ -1132,12 +1146,63 @@ fn stop_failed_error(detail: String) -> UiErr {
     UiErr::of(Coded::new(Code::StopFailed).with("detail", detail))
 }
 
-/// Explicit workspace Stop: serialized with the one model switch, and routed to the owning
-/// registry run when the active publication was adopted. A failed stop leaves the process state
-/// truthfully reported (never a fake "stopped") and does not detach a still-running backend.
-pub async fn stop_instance(app: &Arc<App>, handle: &AppHandle) -> Result<(), UiErr> {
+/// Capture intent synchronously at command admission. A delayed Stop must not
+/// retarget a later explicit start, even if it reuses the same model alias.
+pub fn stop_instance(app: &Arc<App>, handle: &AppHandle) -> impl std::future::Future<Output = Result<(), UiErr>> + Send + 'static {
+    let (app, handle) = (app.clone(), handle.clone());
+    let target = {
+        let mut status = app.eng_update.lock().unwrap();
+        let page = app.instance.lock().unwrap();
+        let id = status.staging_instance.clone().filter(|id| page.instance_id == *id || page.state == "stopped")
+            .or_else(|| {
+                // The update may still be looking up the build or capturing the
+                // workbench. Don't lose an earlier Stop when staging is recorded.
+                (status.busy && page.state == "running" && page.engine == EngineId::Polystrata.as_str()
+                    && page.instance_id.starts_with("adopted:")).then(|| page.instance_id.clone())
+            });
+        if id.is_some() {
+            status.stop_requested = id.clone();
+        }
+        // A retried cleanup can also wait behind another start. Bind it at
+        // admission, just like the Stop that interrupted the update.
+        id.or_else(|| (page.instance_id.starts_with("adopted:") && (page.state == "stopping"
+            || (page.state == "error" && page.message.as_ref().is_some_and(|m| m.code == Code::StopFailed))))
+            .then(|| page.instance_id.clone()))
+    };
+    let target = target.map(|id| (id, app.instances.lock().unwrap().as_ref().map(Arc::downgrade)));
+    async move {
+        let _gate = app.switch_gate.lock().await;
+        let Some((id, layer)) = target else { return stop_instance_locked(&app, &handle).await };
+        let Some(host) = current_host(&app).await else { return Ok(()) };
+        let _op = host.operation().await;
+        let Some(layer) = layer.and_then(|l| l.upgrade()) else { return Ok(()) };
+        if !app.instances.lock().unwrap().as_ref().is_some_and(|active| Arc::ptr_eq(active, &layer)) {
+            return Ok(());
+        }
+        if let Some(ad) = host.adopted_run().filter(|ad| adopted_page_token(ad) == id) {
+            stop_adopted_under_operation(&app, Some(&handle), &host, ad).await?;
+        }
+        Ok(())
+    }
+}
+
+/// A stale desktop action must never fall through to Stop on the current model.
+/// Check after both gates so duplicate clicks cannot retry a subsequent failure.
+pub(super) async fn retry_failed_stop(app: &Arc<App>, handle: &AppHandle, retry: &str) -> Result<(), UiErr> {
     let _gate = app.switch_gate.lock().await;
-    stop_instance_locked(app, handle).await
+    let Some(host) = current_host(app).await else { return Ok(()) };
+    let _op = host.operation().await;
+    let Some(ad) = host.adopted_run() else { return Ok(()) };
+    {
+        let page = app.instance.lock().unwrap();
+        if page.state != "error" || page.stop_retry.as_deref() != Some(retry)
+            || !page.message.as_ref().is_some_and(|m| m.code == Code::StopFailed)
+            || page.instance_id != adopted_page_token(&ad)
+        {
+            return Ok(());
+        }
+    }
+    stop_adopted_under_operation(app, Some(handle), &host, ad).await
 }
 
 /// The body of Stop for a caller that already holds `switch_gate` (the model switch itself).
@@ -1199,21 +1264,27 @@ async fn stop_adopted_under_operation(
 ) -> Result<(), UiErr> {
     let token_before = app.instance.lock().unwrap().instance_id.clone();
     set_instance_opt(app, handle, |i| {
+        i.stop_retry = None;
         i.state = "stopping";
         i.message = Some(Coded::new(Code::InstStopping));
     });
+    let failed = |detail: String| {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        set_instance_opt(app, handle, |i| {
+            if i.instance_id == token_before {
+                i.state = "error";
+                i.message = Some(Coded::new(Code::StopFailed).with("detail", detail.clone()));
+                if token_before == adopted_page_token(&ad) {
+                    i.stop_retry = Some(NEXT.fetch_add(1, Ordering::Relaxed).to_string());
+                }
+            }
+        });
+        stop_failed_error(detail)
+    };
     let layer = match super::instances::layer(app) {
         Ok(l) => l,
-        Err(u) => {
-            let coded = Coded::new(Code::StopFailed).with("detail", u.english());
-            set_instance_opt(app, handle, |i| {
-                if i.instance_id == token_before {
-                    i.state = "error";
-                    i.message = Some(coded.clone());
-                }
-            });
-            return Err(stop_failed_error(u.english()));
-        }
+        Err(u) => return Err(failed(u.english())),
     };
     // A newer same-alias launch, or a runner removed and recreated with the same numeric
     // generation, is not the run this workspace published: clear only the stale publication
@@ -1276,14 +1347,7 @@ async fn stop_adopted_under_operation(
             if let Some(handle) = handle {
                 app.log(handle, "error", "engines", format!("The instance could not be stopped: {detail}"));
             }
-            let coded = Coded::new(Code::StopFailed).with("detail", detail.clone());
-            set_instance_opt(app, handle, |i| {
-                if i.instance_id == token_before {
-                    i.state = "error";
-                    i.message = Some(coded.clone());
-                }
-            });
-            Err(stop_failed_error(detail))
+            Err(failed(detail))
         }
     }
 }
