@@ -3,6 +3,7 @@
 //! * `/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, and `/v1/responses`
 //!   are proxied with streaming bodies (SSE passes through chunk by chunk, nothing is buffered).
 //!   `/v1/responses` is native pass-through only: no protocol translation and no silent fallback.
+//! * `POST /v1/rerank` passes through to an already running backend without switching models.
 //! * `/v1/messages` (Anthropic) is passed through when the engine has it and translated to chat
 //!   completions otherwise ([`anthropic`]).
 //! * [`Gateway::set_audio_hosts`] opts into local transcription and speech without switching the text engine.
@@ -65,7 +66,7 @@ use security::{Decision, FailureLimiter, RouteClass};
 
 use crate::error::{Error, Result};
 use crate::instances::registry::{
-    IdResolution, InstanceRegistry, QueuePermit, QueueRefusal, RegistryInstance, RouteOutcome, RoutingMap,
+    IdResolution, InstanceRegistry, QueuePermit, QueueRefusal, RegistryInstance, RouteKind, RouteOutcome, RoutingMap,
 };
 use crate::instances::{AutoLoad, Instance, InstanceLauncher};
 use crate::library::utc_iso;
@@ -311,8 +312,16 @@ fn changed_chat(g: &mut LogGuard) -> Response {
     openai_error(503, Coded::new(Code::ChatNoModel), "The active model changed before dispatch.", "model_changed", g)
 }
 
+#[derive(Default)]
+struct DiscoveredModels {
+    request: u64,
+    ids: Vec<String>,
+}
+
 struct GwState {
     backend: RwLock<Option<ActiveBackend>>,
+    // Snapshot under backend, in that order. Each publication gets its own discovery results.
+    discovered: RwLock<Arc<Mutex<DiscoveredModels>>>,
     /// Publication identity for a backend adopted from the desktop's instance registry. `None`
     /// for the supervisor's single-model flow and every untagged set_backend caller.
     backend_generation: RwLock<Option<u64>>,
@@ -582,6 +591,7 @@ impl Gateway {
         let addr = listener.local_addr().map_err(|e| Error::Gateway(e.to_string()))?;
         let state = Arc::new(GwState {
             backend: RwLock::new(None),
+            discovered: RwLock::new(Default::default()),
             backend_generation: RwLock::new(None),
             chat_generation: AtomicU64::new(0),
             log: Mutex::new(None),
@@ -859,6 +869,7 @@ impl Gateway {
         let mut backend = self.state.backend.write().unwrap();
         let mut tag = self.state.backend_generation.write().unwrap();
         self.state.chat_generation.fetch_add(1, Ordering::SeqCst);
+        *self.state.discovered.write().unwrap() = Default::default();
         *backend = b;
         *tag = if backend.is_some() { generation } else { None };
     }
@@ -1891,7 +1902,10 @@ async fn route(
     if g.desktop_chat.is_some() {
         return changed_chat(&mut g);
     }
-    let mut backend = st.backend.read().unwrap().clone();
+    let (mut backend, discovered) = {
+        let backend = st.backend.read().unwrap();
+        (backend.clone(), st.discovered.read().unwrap().clone())
+    };
     g.entry.backend_port = backend.as_ref().map(|b| b.port);
     let mg = st.management.read().unwrap().clone();
 
@@ -1928,7 +1942,7 @@ async fn route(
     }
 
     let is_post_api = method == Method::POST
-        && matches!(path, "/v1/chat/completions" | "/v1/completions" | "/v1/embeddings" | "/v1/messages" | "/v1/responses");
+        && matches!(path, "/v1/chat/completions" | "/v1/completions" | "/v1/embeddings" | "/v1/messages" | "/v1/responses" | "/v1/rerank");
     let is_get_models = method == Method::GET && matches!(path, "/v1/models" | "/v1/models/");
     if !is_post_api && !is_get_models {
         return openai_error(
@@ -1970,8 +1984,20 @@ async fn route(
     if g.entry.auth == Some("chat_session") && backend.as_ref().map(|b| &b.alias) != g.entry.model.as_ref() {
         return no_model_running(&mut g);
     }
+    // Reranking has no generic launch mode. Never silently switch or substitute the active model.
+    if path == "/v1/rerank" {
+        // Reading the request body may have spanned a detach or same-port replacement.
+        if st.backend.read().unwrap().is_none() || !Arc::ptr_eq(&discovered, &st.discovered.read().unwrap()) {
+            return no_model_running(&mut g);
+        }
+        if let (Some(b), Some(id)) = (&backend, g.entry.model.as_deref().map(str::trim)) {
+            if !id.is_empty() && !id.eq_ignore_ascii_case(&b.alias) && !discovered.lock().unwrap().ids.iter().any(|known| known == id) {
+                return unknown_rerank_model(id.to_owned(), vec![b.alias.clone()], &mut g);
+            }
+        }
+    }
     // Auto-load: the request names a model that is not the running one and that is allowed to start on request.
-    if let (true, Some(mg), Some(name)) = (is_post_api, &mg, g.entry.model.clone()) {
+    if let (true, Some(mg), Some(name)) = (is_post_api && path != "/v1/rerank", &mg, g.entry.model.clone()) {
         if backend.as_ref().is_none_or(|b| b.alias != name) {
             let ask = crate::autoload::AutoLoadAsk {
                 model: name,
@@ -2032,7 +2058,7 @@ async fn route(
     } else {
         bytes
     };
-    proxy(st, g, &backend, &method, &format!("{path}{query}"), headers, body, messages).await
+    proxy(st, g, &backend, &method, &format!("{path}{query}"), headers, body, messages, discovered).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2186,7 +2212,7 @@ async fn route_instances(
     }
 
     let is_post_api = method == Method::POST
-        && matches!(inner_path.as_str(), "/v1/chat/completions" | "/v1/completions" | "/v1/embeddings" | "/v1/messages" | "/v1/responses");
+        && matches!(inner_path.as_str(), "/v1/chat/completions" | "/v1/completions" | "/v1/embeddings" | "/v1/messages" | "/v1/responses" | "/v1/rerank");
     if !is_post_api {
         return openai_error(
             404,
@@ -2226,6 +2252,10 @@ async fn route_instances(
             }
         },
         None => match map.route_model(g.entry.model.as_deref()) {
+            // Compat would redirect an explicit unknown id to the sole registered instance.
+            RouteOutcome::Instance { kind: RouteKind::Compat, .. } if inner_path == "/v1/rerank" => {
+                return unknown_rerank_model(g.entry.model.clone().unwrap_or_default(), map.known_ids(), &mut g);
+            }
             RouteOutcome::Instance { alias, kind } => (alias, kind.as_str()),
             RouteOutcome::Conflict { id, aliases } => {
                 let msg = format!("the name {id:?} is claimed by more than one instance ({}); Plinth refuses to guess which one you mean", aliases.join(", "));
@@ -2266,7 +2296,7 @@ async fn route_instances(
     // request from another device — when the gateway's own switch agrees (`gateway.auto_load_remote`,
     // which a management-authenticated request also satisfies). Nothing else starts an instance,
     // and nothing here ever stops one (section 9, invariant 2).
-    let auto_load_ok = is_post_api && g.entry.auth != Some("chat_session")
+    let auto_load_ok = is_post_api && inner_path != "/v1/rerank" && g.entry.auth != Some("chat_session")
         && inst.definition.auto_load == AutoLoad::Allow
         && (!g.entry.remote || st.auto_load().remote || admitted.is_some_and(|a| a.is_management()));
     let Some(q) = reg.queue_handle(&alias).await else {
@@ -2840,6 +2870,47 @@ async fn translated_messages_permit(st: &Arc<GwState>, mut g: LogGuard, target: 
     stream_response_permit(StatusCode::OK, HeaderValue::from_static("text/event-stream; charset=utf-8"), body, g, Some(permit))
 }
 
+/// Observe the existing upstream stream without probing, changing bytes, or delaying chunks.
+/// Only complete plain model lists can authorize additional IDs. Bound the extra copy to 1 MiB.
+fn observe_models(mut stream: ByteStream, discovered: Arc<Mutex<DiscoveredModels>>, request: u64) -> ByteStream {
+    let mut buf = Some(Vec::new());
+    Box::pin(futures_util::stream::poll_fn(move |cx| {
+        let next = stream.as_mut().poll_next(cx);
+        match &next {
+            Poll::Ready(Some(Ok(chunk))) => {
+                if let Some(bytes) = &mut buf {
+                    if bytes.len() + chunk.len() <= 1 << 20 {
+                        bytes.extend_from_slice(chunk);
+                    } else {
+                        buf = None;
+                    }
+                }
+            }
+            Poll::Ready(None) => {
+                let list = buf.take().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+                let ids = list.as_ref().and_then(|v| v["data"].as_array()).into_iter().flatten()
+                    .filter(|row| row["loaded"] != false)
+                    .filter_map(|row| row["id"].as_str().map(str::to_owned)).collect();
+                let mut latest = discovered.lock().unwrap();
+                if request > latest.request {
+                    *latest = DiscoveredModels { request, ids };
+                }
+            }
+            Poll::Ready(Some(Err(_))) => buf = None,
+            Poll::Pending => {}
+        }
+        next
+    }))
+}
+
+fn direct_model_listing(method: &Method, path_and_query: &str, url: &str, up: &reqwest::Response) -> bool {
+    // Reqwest normalizes HTTP :80 away. Compare both complete URLs under the same rules.
+    method == Method::GET
+        && matches!(path_and_query, "/v1/models" | "/v1/models/")
+        && up.status() == StatusCode::OK
+        && reqwest::Url::parse(url).is_ok_and(|requested| &requested == up.url())
+}
+
 async fn proxy(
     st: &Arc<GwState>,
     mut g: LogGuard,
@@ -2849,6 +2920,7 @@ async fn proxy(
     headers: &HeaderMap,
     body: Bytes,
     anthropic_errors: bool,
+    discovered: Arc<Mutex<DiscoveredModels>>,
 ) -> Response {
     let url = format!("http://127.0.0.1:{}{path_and_query}", backend.port);
     let mut rq = st.http.request(method.clone(), &url);
@@ -2868,12 +2940,14 @@ async fn proxy(
                 .unwrap_or_else(|| HeaderValue::from_static("application/json"));
             let is_sse = ct.to_str().is_ok_and(|c| c.starts_with("text/event-stream"));
             let tap = g.attach_tap(is_sse);
+            let listing = direct_model_listing(method, path_and_query, &url, &up);
             let stream: ByteStream = Box::pin(up.bytes_stream().map(move |r| {
                 if let (Ok(b), Some(t)) = (&r, &tap) {
                     t.lock().unwrap().push(b);
                 }
                 r.map_err(std::io::Error::other)
             }));
+            let stream = if listing { observe_models(stream, discovered, g.entry.id) } else { stream };
             stream_response(status, ct, stream, g)
         }
         Err(e) => {
@@ -3114,6 +3188,12 @@ fn names_the_model(definition: &Instance, asked: &str) -> bool {
         || asked.eq_ignore_ascii_case(stem)
         || asked.eq_ignore_ascii_case(&definition.alias)
         || definition.model_alias.as_deref().is_some_and(|m| asked.eq_ignore_ascii_case(m))
+}
+
+fn unknown_rerank_model(id: String, known: Vec<String>, g: &mut LogGuard) -> Response {
+    let msg = format!("no instance declares {id:?}; known ids: {}", known.join(", "));
+    let c = Coded::new(Code::ModelNotFound).with("id", id).with("known", json!(known));
+    openai_error(404, c, &msg, "model_not_found", g)
 }
 
 /// The 503 0.1.7 answered with when no model was running (`no_model_running`), used by the two
@@ -3904,6 +3984,41 @@ async fn management(st: &Arc<GwState>, mut g: LogGuard, method: &Method, path: &
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn direct_model_listing_matches_the_normalized_request_only() {
+        use reqwest::{ResponseBuilderExt, Url};
+
+        let response = |target: &str, status: u16| {
+            let raw = axum::http::Response::builder()
+                .status(status)
+                .url(Url::parse(target).unwrap())
+                .body(r#"{"data":[{"id":"bge-reranker"}]}"#)
+                .unwrap();
+            reqwest::Response::from(raw)
+        };
+        let path = "/v1/models";
+        let requested = "http://127.0.0.1:80/v1/models";
+        let direct = response(requested, 200);
+        assert_eq!(direct.url().as_str(), "http://127.0.0.1/v1/models");
+        assert!(direct_model_listing(&Method::GET, path, requested, &direct), "{requested} -> {}", direct.url());
+
+        let other = "http://127.0.0.1:8080/v1/models/";
+        assert!(direct_model_listing(&Method::GET, "/v1/models/", other, &response(other, 200)));
+        assert!(!direct_model_listing(&Method::POST, path, requested, &direct));
+        assert!(!direct_model_listing(&Method::GET, path, requested, &response(requested, 302)));
+        let query = "http://127.0.0.1:80/v1/models?extra=1";
+        assert!(!direct_model_listing(&Method::GET, "/v1/models?extra=1", query, &response(query, 200)));
+        for redirected in [
+            "https://127.0.0.1/v1/models",
+            "http://localhost/v1/models",
+            "http://127.0.0.1:8080/v1/models",
+            "http://127.0.0.1/v1/models/",
+            "http://127.0.0.1/v1/models?extra=1",
+        ] {
+            assert!(!direct_model_listing(&Method::GET, path, requested, &response(redirected, 200)), "{redirected}");
+        }
+    }
 
     fn row(id: &str, modalities: Value) -> Value {
         json!({ "id": id, "object": "model", "architecture": { "input_modalities": modalities } })
