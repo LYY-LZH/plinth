@@ -25,6 +25,7 @@ use std::{
 };
 use tauri::{AppHandle, Emitter};
 
+pub(super) mod basalt_approved;
 pub(super) mod last_good;
 pub(super) mod workbench;
 
@@ -635,6 +636,18 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
         Some(host)
     };
     let wanted = profile.as_deref().map(str::trim).filter(|p| !p.is_empty()).map(str::to_string);
+    // An explicitly approved Basalt page is held to its complete approved inputs (including the
+    // resolved vision choice) before readiness or any engine preparation can turn a drifted
+    // approval into a different message or side effect.
+    if approved.is_some() && q4 == Some(EngineId::Basalt) {
+        let (r2, p2, mid2, a2) = (root.clone(), path.clone(), model_id.clone(), approved.clone());
+        tokio::task::spawn_blocking(move || {
+            qeng::hold_to_approved_for_start_with_model(&r2, &p2, EngineId::Basalt, None, mid2.as_deref(), a2.as_ref())
+        })
+        .await
+        .map_err(|e| fail(internal_plain(e.to_string())))?
+        .map_err(fail)?;
+    }
     let (adapter_dyn, llama): (Arc<dyn EngineAdapter>, _) = if let Some(id) = q4 {
         let (a2, r2, p2) = (app.clone(), root.clone(), path.clone());
         let wanted_for_ready = wanted.clone();
@@ -685,8 +698,8 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
     .map_err(fail)?;
     // The model this start loads is the one that was approved, by its content: looked up again by name, it may be another file now.
     if q4.is_some() && approved.is_some() {
-        let (r2, p2, ple, a2, engine_id) = (root.clone(), path.clone(), pre_open_ple.clone(), approved.clone(), q4.unwrap_or(EngineId::LlamaCpp));
-        tokio::task::spawn_blocking(move || qeng::hold_to_approved_for_start(&r2, &p2, engine_id, ple.as_deref(), a2.as_ref()))
+        let (r2, p2, ple, mid2, a2, engine_id) = (root.clone(), path.clone(), pre_open_ple.clone(), model_id.clone(), approved.clone(), q4.unwrap_or(EngineId::LlamaCpp));
+        tokio::task::spawn_blocking(move || qeng::hold_to_approved_for_start_with_model(&r2, &p2, engine_id, ple.as_deref(), mid2.as_deref(), a2.as_ref()))
             .await
             .map_err(|e| internal_plain(e.to_string()))
             .map_err(fail)?
@@ -890,20 +903,43 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
             _ => None,
         }
     } else { None };
-    let rep = match routed {
-        Some(workbench::Outcome::Current) => return Ok(()),
-        Some(workbench::Outcome::Started(report, watch, restart)) => {
-            adoption = Some((watch, restart));
-            report
+    let mut basalt_watch = None;
+    let basalt_report = match (q4, approved.as_ref(), model_id.as_deref()) {
+        (Some(EngineId::Basalt), Some(inputs), Some(id)) => {
+            let layer = super::instances::layer(app).map_err(fail)?;
+            if let Some(refusal) = &layer.refused {
+                return Err(fail(UiErr::of(refusal.clone())));
+            }
+            if layer.routing && layer.lock.is_none() {
+                return Err(fail(ui(Code::InstanceInvalid, &[("detail", json!("Basalt gateway ownership changed"))], &[])));
+            }
+            let Some((report, watch)) = basalt_approved::start(
+                &host, &layer, adapter_dyn.clone(), &model, checked_opts.as_ref().unwrap_or(&opts),
+                preset_id, profile_used.clone(), &facts, &root, id, inputs,
+            ).await.map_err(|u| fail_with(u, offer.clone()))? else { return Ok(()) };
+            basalt_watch = Some(watch);
+            Some(report)
         }
-        None => host
-        .switch_to_approved_under_operation(adapter_dyn, &model, checked_opts.as_ref().unwrap_or(&opts), preset_id, &facts, &StartOptions::configured(), approved.as_ref(), parsed_shards.as_deref(), &Fwd(|_| {}))
-        .await
-        .map_err(|e| errors::from_engines(&e))
-        .map_err(|u| fail_with(u, offer.clone()))?,
+        _ => None,
+    };
+    let rep = if let Some(report) = basalt_report {
+        report
+    } else {
+        match routed {
+            Some(workbench::Outcome::Current) => return Ok(()),
+            Some(workbench::Outcome::Started(report, watch, restart)) => {
+                adoption = Some((watch, restart));
+                report
+            }
+            None => host
+            .switch_to_approved_under_operation(adapter_dyn, &model, checked_opts.as_ref().unwrap_or(&opts), preset_id, &facts, &StartOptions::configured(), approved.as_ref(), parsed_shards.as_deref(), &Fwd(|_| {}))
+            .await
+            .map_err(|e| errors::from_engines(&e))
+            .map_err(|u| fail_with(u, offer.clone()))?,
+        }
     };
     let guards = (library_guard, op_guard);
-    let _publication = if adoption.is_some() { Some(guards) } else { drop(guards); None };
+    let _publication = if adoption.is_some() || basalt_watch.is_some() { Some(guards) } else { drop(guards); None };
     if let Some(id) = model_id.as_deref() {
         last_good::record(app, &lib, id, &rep, &opts);
     }
@@ -973,6 +1009,17 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
     }
     if let Some((watch, restart)) = adoption {
         workbench::watch_page(app, handle, &host, watch, restart).await?;
+    }
+    if let Some(watch) = basalt_watch {
+        let (view, _) = watch.runner.view_with_token();
+        spawn_adopted_page_watch(
+            app.clone(),
+            handle.clone(),
+            rep.status.id.clone(),
+            view.generation,
+            watch.runner,
+            watch.page_events,
+        );
     }
     let addr = app.gateway_addr.lock().unwrap().clone();
     app.log(handle, "info", "engines", format!("{name} is ready · {eng_label} · unified API http://{addr}/v1 · about {vram_used} MB of video memory"));

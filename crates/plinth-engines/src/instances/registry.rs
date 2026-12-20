@@ -1058,6 +1058,38 @@ impl InstanceRegistry {
         Ok(token)
     }
 
+    /// Register a temporary, explicitly approved Basalt route for the desktop approval page.
+    /// The host's current registry attachment owns this route. No definition is written to disk.
+    pub async fn register_approved_session(
+        &self, def: Instance, host: &crate::host::EngineHost,
+    ) -> Result<RunnerToken, ManageError> {
+        let session = host.approved_session(self)
+            .ok_or_else(|| mem_err(409, Code::InstanceInvalid, "approved launch host detached"))?;
+        def.validate().map_err(|s| mem_err(400, Code::InstanceInvalid, s))?;
+        if def.engine.id != crate::EngineId::Basalt || !def.engine.has_build_selected()
+            || def.model.sha256.is_none()
+            || !def.alias.starts_with("basalt-approved-")
+            || def.auto_load != super::AutoLoad::Deny || def.restart != Default::default()
+        {
+            return Err(mem_err(409, Code::InstanceInvalid, "invalid approved Basalt launch"));
+        }
+        let mut entries = self.inner.entries.lock().await;
+        let key = def.alias.clone();
+        let claimed = super::claimed_ids(&def);
+        if entries.contains_key(&key) || self.store().exists(&key)
+            || self.snapshot().await.entries().iter().flat_map(MapEntry::ids)
+                .any(|id| claimed.iter().any(|wanted| id_key(id) == id_key(wanted)))
+        {
+            return Err(mem_err(409, Code::InstanceAliasConflict, "approved launch alias is taken"));
+        }
+        let mut entry = Entry::new(def, self.inner.library.clone(), self.inner.ports.clone())?;
+        entry.session = Some(session);
+        let token = entry.runner.token();
+        entries.insert(key, Arc::new(entry));
+        self.rebuild_map_locked(&entries).await;
+        Ok(token)
+    }
+
     pub async fn is_workbench(&self, alias: &str) -> bool {
         self.entry(alias).await.is_some_and(|e| e.session.is_some())
     }
@@ -1386,7 +1418,7 @@ impl InstanceRegistry {
         args: InstanceStart<'_>,
         expected: Option<&Instance>,
     ) -> Result<RunnerOutcome, ManageError> {
-        self.start_with_plan(alias, args, expected, None, None)
+        self.start_with_plan(alias, args, expected, None, None, None)
             .await
             .map(|(outcome, _)| outcome)
     }
@@ -1398,6 +1430,7 @@ impl InstanceRegistry {
         expected: Option<&Instance>,
         plan: Option<Definition>,
         session: Option<RunnerToken>,
+        content: Option<&super::identity::ContentProof>,
     ) -> Result<(RunnerOutcome, Option<PublishedLaunch>), ManageError> {
         let Some(entry) = self.entry(alias).await else {
             return Err(mem_err(
@@ -1446,6 +1479,32 @@ impl InstanceRegistry {
             .is_some_and(|p| p.instance().created_at != definition.created_at)
         {
             return Err(mem_err(409, Code::InstanceInvalid, "instance was replaced"));
+        }
+        // A prepared launch may have waited for this lifecycle lock. Recheck its complete
+        // prepared inputs, and for Basalt its approved input identity, as they resolve now: a
+        // file changed while waiting is refused before any child is spawned or any existing
+        // instance is replaced.
+        if let Some(planned) = plan.as_ref().filter(|_| definition.engine.id == crate::EngineId::Basalt) {
+            let manifest = args.engine.manifest();
+            crate::instances::identity::store::check_planned_under_lock(
+                &self.inner.store,
+                planned,
+                &manifest.engine_id,
+                args.preset.id,
+                args.prepared,
+                &args.locks,
+                content,
+            )
+            .map_err(|why| {
+                mem_err(
+                    409,
+                    Code::PlanInputChanged,
+                    format!(
+                        "the approved inputs for instance {alias:?} changed before the launch could start ({why}); nothing was started. Plan again to see what the files are now, and approve that."
+                    ),
+                )
+                .with("alias", alias.to_string())
+            })?;
         }
         // Section 1.3 before anything else: which file may this instance run, and is its content
         // the recorded hash? A mismatch is answered here, with both digests, and nothing starts.

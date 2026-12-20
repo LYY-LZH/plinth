@@ -224,6 +224,47 @@ fn identity_now_with_ple(lib: &EngLibrary, model: &ModelFiles, ple: Option<&Path
     plinth_engines::qwen4::identity_now_with_ple(lib, model, ple).map_err(|e| errors::from_engines(&e))
 }
 
+/// Whether this Basalt model is a GGUF conversion (whose approval includes the resolved vision
+/// choice) rather than a native `.basalt` pack (which reads no separate projector).
+fn basalt_conversion(model: &ModelFiles) -> bool {
+    !plinth_engines::basalt::native_pack::is_basalt_pack(model)
+}
+
+/// Use the same row for planning, conversion, readiness and launch. An unreadable
+/// explicit choice must not turn into automatic projector discovery.
+fn basalt_vision_choice(
+    lib: &EngLibrary, engine: EngineId, model: &ModelFiles, model_id: Option<&str>,
+) -> Result<Option<plinth_engines::MmprojChoice>, UiErr> {
+    if engine != EngineId::Basalt || !basalt_conversion(model) {
+        return Ok(None);
+    }
+    match model_id {
+        Some(id) => plinth_engines::modelmeta::vision_choice(lib, id).map_err(|e| UiErr::of(e.coded())),
+        None => Ok(None),
+    }
+}
+
+/// The approval identity for one engine: Strata's PLE table is handled by its callers; a Basalt
+/// GGUF conversion binds the actual resolved vision choice; every other engine keeps the ordinary
+/// model-file identity.
+fn identity_now_for_engine(lib: &EngLibrary, model: &ModelFiles, engine: EngineId, choice: Option<&plinth_engines::MmprojChoice>) -> Result<plinth_engines::types::InputIdentity, UiErr> {
+    if engine == EngineId::Basalt && basalt_conversion(model) {
+        Ok(plinth_engines::qwen4::basalt_input_identity(lib, model, choice))
+    } else {
+        identity_now(lib, model)
+    }
+}
+
+/// Like [`identity_now_for_engine`] for a start/prepare check: reads the selected projector's bytes
+/// in full so a same-size/same-time replacement cannot keep an old approved digest.
+fn identity_now_verified_for_engine(lib: &EngLibrary, model: &ModelFiles, engine: EngineId, choice: Option<&plinth_engines::MmprojChoice>) -> Result<plinth_engines::types::InputIdentity, UiErr> {
+    if engine == EngineId::Basalt && basalt_conversion(model) {
+        Ok(plinth_engines::qwen4::basalt_input_identity_now(lib, model, choice))
+    } else {
+        identity_now(lib, model)
+    }
+}
+
 fn ple_ui_err(id: &str, e: plinth_engines::manage::ManageError) -> UiErr {
     let mut coded = e.coded();
     if coded.code == Code::StrataNoPleSource {
@@ -400,10 +441,11 @@ pub fn hold_to_approved_for_model(root: &Path, model_path: &Path, engine: Engine
     let lib = EngLibrary::new(root);
     let ple = if engine == EngineId::Strata { saved_ple_with_model(&lib, root, model_path, engine, model_id)? } else { None };
     let model = model_files_for_launch(model_path, engine, ple.as_deref())?;
+    let choice = basalt_vision_choice(&lib, engine, &model, model_id)?;
     let now = if engine == EngineId::Strata {
         identity_now_with_ple(&lib, &model, ple.as_deref())?
     } else {
-        identity_now(&lib, &model)?
+        identity_now_verified_for_engine(&lib, &model, engine, choice.as_ref())?
     };
     plinth_engines::qwen4::hold_to_approved(approved, Some(&now), &model).map_err(|e| errors::from_engines(&e))
 }
@@ -419,10 +461,16 @@ pub fn hold_to_approved_with_ple(root: &Path, model_path: &Path, ple: Option<&Pa
 /// Holds a start's approved files to what the started engine actually reads: Strata's GGUF route uses its
 /// resolved PLE choice in the approval identity; every other engine keeps the ordinary model identity.
 pub fn hold_to_approved_for_start(root: &Path, model_path: &Path, engine: EngineId, ple: Option<&Path>, approved: Option<&plinth_engines::types::InputIdentity>) -> Result<(), UiErr> {
+    hold_to_approved_for_start_with_model(root, model_path, engine, ple, None, approved)
+}
+
+/// [`hold_to_approved_for_start`] with the exact library row id so a Basalt conversion's saved
+/// vision choice is resolved for this start, not guessed from an unrelated model id.
+pub fn hold_to_approved_for_start_with_model(root: &Path, model_path: &Path, engine: EngineId, ple: Option<&Path>, model_id: Option<&str>, approved: Option<&plinth_engines::types::InputIdentity>) -> Result<(), UiErr> {
     if engine == EngineId::Strata {
         hold_to_approved_with_ple(root, model_path, ple, approved)
     } else {
-        hold_to_approved_for_engine(root, model_path, engine, approved)
+        hold_to_approved_for_model(root, model_path, engine, model_id, approved)
     }
 }
 
@@ -520,8 +568,17 @@ pub fn plan_blocking_for_model(app: &App, root: &Path, id: EngineId, model_path:
     let lib = EngLibrary::new(root);
     // Resolve the explicit PLE choice before opening the model: for a Strata GGUF with a proven missing last PLE
     // piece the model opens through that choice, and the choice is part of the approval identity below.
-    let ple_opts = ple_options_with_model(&lib, root, model_path, model_id, a.side_inputs())?;
+    let mut ple_opts = ple_options_with_model(&lib, root, model_path, model_id, a.side_inputs())?;
     let model = model_files_for_launch(model_path, id, ple_opts.ple_gguf.as_deref())?;
+    if id == EngineId::Basalt && basalt_conversion(&model) {
+        ple_opts.mmproj = basalt_vision_choice(&lib, id, &model, model_id)?;
+        // The vision choice is part of the approval identity: read the projector once before the
+        // plan is shown so the identity is of content, never an unapprovable preview.
+        let pairing = plinth_engines::vision::resolve(model.first(), ple_opts.mmproj.as_ref());
+        if let Some(projector) = pairing.file.as_deref() {
+            plinth_engines::model_digest::refresh(&lib, "the vision projector", projector, sink).map_err(|e| errors::from_engines(&e))?;
+        }
+    }
     let strata_native = model_path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("strata"));
     let sup = a.probe_model(&model, facts);
     if sup.level == SupportLevel::Unsupported {
@@ -609,7 +666,7 @@ pub fn plan_blocking_for_model(app: &App, root: &Path, id: EngineId, model_path:
     let inputs = if id == EngineId::Strata {
         identity_now_with_ple(&lib, &model, ple_opts.ple_gguf.as_deref())?
     } else {
-        identity_now(&lib, &model)?
+        identity_now_for_engine(&lib, &model, id, ple_opts.mmproj.as_ref())?
     };
     if !installed.is_empty() {
         let plan: PrepPlan = a.plan_for_hardware(&model, &ple_opts, facts).map_err(|e| errors::from_engines(&e))?;
@@ -1059,9 +1116,12 @@ pub(crate) fn prepare_step_for_model(
     sink: &dyn Progress,
 ) -> Result<bool, plinth_engines::Error> {
     let a = make(app, root, id).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
-    let ple_opts = ple_options_with_model(&EngLibrary::new(root), root, model_path, model_id, a.side_inputs())
+    let lib = EngLibrary::new(root);
+    let mut ple_opts = ple_options_with_model(&lib, root, model_path, model_id, a.side_inputs())
         .map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
     let model = model_files_for_launch(model_path, id, ple_opts.ple_gguf.as_deref()).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
+    ple_opts.mmproj = basalt_vision_choice(&lib, id, &model, model_id)
+        .map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
     let plan = a.plan_for_hardware(&model, &ple_opts, facts)?;
     // The files must be the ones the user approved, by content. A file Plinth holds no digest for (it changed since it was read) is
     // read once (the sink shows the file and its size), and its digest is then compared with the approved one. The plan is not used
@@ -1192,12 +1252,14 @@ pub fn ready_or_explain_for_profile(app: &App, root: &Path, id: EngineId, model_
 /// resolved even when the physical first shard is a verified source alias that no sidecar row names directly.
 pub fn ready_or_explain_for_model(app: &App, root: &Path, id: EngineId, model_path: &Path, model_id: Option<&str>, facts: &HardwareFacts, profile: Option<&str>) -> Result<Vec<String>, UiErr> {
     let a = make(app, root, id)?;
-    let ple_opts = ple_options_for_profile_with_model(&EngLibrary::new(root), root, model_path, model_id, a.side_inputs(), profile)?;
+    let lib = EngLibrary::new(root);
+    let mut ple_opts = ple_options_for_profile_with_model(&lib, root, model_path, model_id, a.side_inputs(), profile)?;
     let model = model_files_for_launch(model_path, id, ple_opts.ple_gguf.as_deref())?;
     if a.installed().is_empty() {
         return Err(ui(Code::QengNotInstalled, &[("engine", json!(label(id)))], &[errors::GO_PREPARE]));
     }
     super::launch_check::specialist(a.as_ref(), facts)?;
+    ple_opts.mmproj = basalt_vision_choice(&lib, id, &model, model_id)?;
     let plan = a.plan_for_hardware(&model, &ple_opts, facts).map_err(|e| errors::from_engines(&e))?;
     if let Some(d) = &plan.derived {
         if d.state != "ready" {
@@ -2818,7 +2880,13 @@ mod ple_step_b_desktop_tests {
                 let app = Arc::new(App::for_test(&root));
                 let q = plan_blocking(&app, &root, engine, &model, &hw(), None, &plinth_engines::NoProgress)
                     .unwrap_or_else(|u| panic!("{engine:?} with_ple={with_ple} plans: {}", u.plain()));
-                assert_eq!(approved_inputs(&json!({ "q4": q.json.clone() })).unwrap(), ordinary, "{engine:?} with_ple={with_ple}: {}", q.json);
+                // A Basalt GGUF conversion additionally fixes its resolved vision choice (none here).
+                let expected_identity = if engine == EngineId::Basalt {
+                    identity_now_for_engine(&lib, &m, engine, None).unwrap()
+                } else {
+                    ordinary.clone()
+                };
+                assert_eq!(approved_inputs(&json!({ "q4": q.json.clone() })).unwrap(), expected_identity, "{engine:?} with_ple={with_ple}: {}", q.json);
                 assert!(q.json["ple_table"].is_null(), "{engine:?} with_ple={with_ple} must not resolve a Strata PLE table");
                 let approved = check_approvable(&json!({ "q4": q.json.clone() }), "Qwen4").unwrap_or_else(|u| panic!("{engine:?}: {}", u.plain()));
                 hold_to_approved_for_engine(&root, &model, engine, Some(&approved))

@@ -416,6 +416,60 @@ pub fn input_identity(lib: &Library, model: &ModelFiles) -> InputIdentity {
     identity_from_parts(&shard_identities(lib, model))
 }
 
+/// The identity of a Basalt GGUF conversion plan: every model shard plus the resolved vision choice.
+///
+/// Automatic resolution is fixed to its actual outcome: no projector has the explicit `vision:off` role, and a
+/// found projector has the `vision:projector` role with its file token and the SHA-256 of its bytes, so a
+/// same-size/same-time replacement or a switch to a different file of equal bytes is another identity. Before
+/// the projector is hashed it is a preview (`unhashed:...`), which cannot approve. A native `.basalt` pack does
+/// not read a separate projector and keeps the model-only identity.
+pub fn basalt_input_identity(lib: &Library, model: &ModelFiles, choice: Option<&crate::types::MmprojChoice>) -> InputIdentity {
+    let mut parts = shard_identities(lib, model);
+    append_vision_part(lib, &mut parts, model, choice, false);
+    identity_from_parts(&parts)
+}
+
+/// The current identity of a Basalt GGUF plan when it is checked again before a side effect or a launch.
+///
+/// Unlike the plan-time preview this reads the selected projector's bytes in full (`sha256_file`), so an
+/// in-place same-size/same-time edit outside the sampled witness windows cannot keep the old digest.
+pub fn basalt_input_identity_now(lib: &Library, model: &ModelFiles, choice: Option<&crate::types::MmprojChoice>) -> InputIdentity {
+    let mut parts = shard_identities(lib, model);
+    append_vision_part(lib, &mut parts, model, choice, true);
+    identity_from_parts(&parts)
+}
+
+fn append_vision_part(lib: &Library, parts: &mut Vec<(String, String, bool)>, model: &ModelFiles, choice: Option<&crate::types::MmprojChoice>, full_hash: bool) {
+    let pairing = crate::vision::resolve(model.first(), choice);
+    match choice {
+        Some(crate::types::MmprojChoice::Off) => parts.push(("vision:off".into(), "off".into(), true)),
+        Some(crate::types::MmprojChoice::File(path)) => {
+            if pairing.file.as_deref() == Some(path.as_path()) {
+                push_vision_file(lib, parts, "vision:projector", path, full_hash);
+            } else {
+                parts.push((format!("{UNHASHED}vision:projector"), format!("{}:{}", file_identity(path), file_token(path)), false));
+            }
+        }
+        None => match pairing.file.as_deref() {
+            Some(path) => push_vision_file(lib, parts, "vision:projector", path, full_hash),
+            None => parts.push(("vision:off".into(), "off".into(), true)),
+        },
+    }
+}
+
+fn push_vision_file(lib: &Library, parts: &mut Vec<(String, String, bool)>, role: &str, path: &Path, full_hash: bool) {
+    let token = file_token(path);
+    let digest = if full_hash {
+        plinth_core::hash::sha256_file(path).ok().map(|(sha, _)| sha.to_ascii_lowercase())
+    } else {
+        model_digest::known(lib, path).map(|sha| sha.to_ascii_lowercase())
+    };
+    match digest {
+        Some(sha) => parts.push((role.into(), format!("{sha}:{token}"), true)),
+        None => parts.push((format!("{UNHASHED}{role}"), format!("{}:{token}", file_identity(path)), false)),
+    }
+}
+
 /// The identity of what a Strata GGUF launch reads, including the PLE table actually selected (the model's own part, or a
 /// chosen file outside the shards). The chosen PLE is a content role of its own (`ple:selected`, never `weights:shard-*`):
 /// a selected model shard is named by its canonical index and the digest already carried for that shard (hard-link aliases
@@ -457,6 +511,8 @@ pub fn check_approved_inputs(lib: &Library, plan: &PrepPlan) -> crate::Result<()
     check_identity(plan, || {
         if plan.engine == crate::types::EngineId::Strata && is_gguf_model(&plan.model) {
             input_identity_with_ple(lib, &plan.model, plan.options.ple_gguf.as_deref())
+        } else if plan.engine == crate::types::EngineId::Basalt && plan.native_pack.is_none() && is_gguf_model(&plan.model) {
+            Ok(basalt_input_identity_now(lib, &plan.model, plan.options.mmproj.as_ref()))
         } else {
             Ok(input_identity(lib, &plan.model))
         }

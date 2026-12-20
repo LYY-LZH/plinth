@@ -202,7 +202,8 @@ pub struct EngineHost {
     /// The registry that owns an adopted runner's process, port and model locks. A switch that
     /// replaces an adopted publication stops exactly that runner generation through it; a failed
     /// cleanup keeps the adopted publication and route intact. `None` keeps the structured refusal.
-    adopted_registry: StdMutex<Option<InstanceRegistry>>,
+    /// The epoch belongs to this attachment, even when two hosts see the same registry.
+    adopted_registry: StdMutex<Option<(InstanceRegistry, Arc<()>)>>,
     /// Serializes publication changes (publish, replace, clear) so a late event cannot interleave
     /// with a takeover of the same alias.
     publication: Arc<StdMutex<()>>,
@@ -536,7 +537,7 @@ impl EngineHost {
             .adopted_registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .clone();
+            .as_ref().map(|(registry, _)| registry.clone());
         let Some(registry) = registry else {
             return serde_json::Value::Null;
         };
@@ -719,13 +720,20 @@ impl EngineHost {
     /// Registers the registry that can stop an adopted registry runner by its exact alias,
     /// runner id and launch generation before a switch may start a successor.
     pub fn set_adopted_registry(&self, registry: Option<InstanceRegistry>) {
-        *self.adopted_registry.lock().unwrap_or_else(|p| p.into_inner()) = registry;
+        *self.adopted_registry.lock().unwrap_or_else(|p| p.into_inner()) =
+            registry.map(|registry| (registry, Arc::new(())));
+    }
+
+    pub(crate) fn approved_session(&self, registry: &InstanceRegistry) -> Option<std::sync::Weak<()>> {
+        let attached = self.adopted_registry.lock().ok()?;
+        let (current, owner) = attached.as_ref()?;
+        current.same_registry(registry).then(|| Arc::downgrade(owner))
     }
 
     /// Stops the exact adopted runner this publication names, or refuses with a structured
     /// conflict while keeping the publication, gateway route, process, port and model locks.
     async fn stop_adopted(&self, adopted: &AdoptedRun, why: Ended) -> Result<()> {
-        let registry = self.adopted_registry.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let registry = self.adopted_registry.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|(r, _)| r.clone());
         let Some(registry) = registry else {
             return Err(adopted_stop_refusal(format!(
                 "the adopted instance {:?} is still published on this host and no exact stop path is available; stop it before starting another model",
@@ -799,7 +807,7 @@ impl EngineHost {
     }
 
     async fn check_pending_registry(&self, adopted_alias: Option<String>) -> Result<()> {
-        let registry = self.adopted_registry.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let registry = self.adopted_registry.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|(r, _)| r.clone());
         let Some(registry) = registry else { return Ok(()); };
         for inst in registry.list().await {
             let v = &inst.view;
@@ -909,10 +917,13 @@ impl EngineHost {
     /// this separate publication guard also excludes asynchronous exit callbacks.
     pub(crate) fn adopt_confirmed(
         self: &Arc<Self>, registry: &InstanceRegistry, info: RunInfo, expected: Option<u64>,
-        runner: Arc<InstanceRunner>, token: RunnerToken, pid: u32,
+        runner: Arc<InstanceRunner>, token: RunnerToken, pid: u32, session: Option<&std::sync::Weak<()>>,
     ) -> Option<u64> {
         let attached = self.adopted_registry.lock().ok()?;
-        if !attached.as_ref()?.same_registry(registry) {
+        let (current, owner) = attached.as_ref()?;
+        if !current.same_registry(registry)
+            || session.is_some_and(|epoch| !epoch.ptr_eq(&Arc::downgrade(owner)))
+        {
             return None;
         }
         let _serial = self.publication.lock().ok()?;
@@ -1793,6 +1804,11 @@ impl EngineHost {
         let plan = blocking(|| adapter.resolve_inputs(plan, sink))?;
         if let Some(approved) = approved {
             crate::qwen4::check_against_approved(approved, &plan)?;
+        }
+        // Basalt's approval includes its vision choice; verify the complete input set as it is now
+        // before the Python dependency check or any conversion side effect.
+        if plan.engine == EngineId::Basalt {
+            blocking(|| crate::qwen4::check_approved_inputs(&self.library, &plan))?;
         }
         // This is the actual, resolved build. A locked Basalt serving environment must be
         // usable before conversion, before stopping the current engine, and before spawning.
