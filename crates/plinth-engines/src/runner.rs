@@ -536,6 +536,7 @@ impl GateParts {
         let poll = poll_interval
             .unwrap_or_else(|| *self.poll_interval.lock().unwrap_or_else(|p| p.into_inner()));
         let mut deadline: Option<Instant> = None;
+        let mut warmup_timeout = None;
         let health_path = spec.endpoint.health_path.clone();
         loop {
             // A crash recorded a moment earlier is never overwritten by a late answer.
@@ -586,6 +587,11 @@ impl GateParts {
                     .or_else(|| *self.ready_timeout.lock().unwrap_or_else(|p| p.into_inner()))
                     .unwrap_or(health.ready_timeout);
                 deadline = Some(Instant::now() + timeout);
+                // Basalt's first completion can take much longer than a health
+                // probe. Preserve the supervisor's configured warm-up budget.
+                if spec.engine_id.as_engine_id() == Some(crate::EngineId::Basalt) {
+                    warmup_timeout = Some(timeout);
+                }
             }
             match health.state.clone() {
                 Readiness::Ready => {
@@ -610,7 +616,7 @@ impl GateParts {
                     // refusal is never re-read as a pass: the engine's text is kept verbatim.
                     if let Some(warmup) = &health.warmup {
                         if let Err(failure) = self
-                            .perform_warmup(spec, warmup.path.as_str(), warmup.max_tokens)
+                            .perform_warmup(spec, warmup.path.as_str(), warmup.max_tokens, warmup_timeout)
                             .await
                         {
                             return GateOutcome::Failed(failure);
@@ -713,6 +719,7 @@ impl GateParts {
         spec: &ContractLaunchSpec,
         path: &str,
         max_tokens: u32,
+        timeout: Option<Duration>,
     ) -> std::result::Result<(), RunnerFailure> {
         let model = spec.endpoint.alias.clone();
         let body = serde_json::json!({
@@ -723,13 +730,12 @@ impl GateParts {
         })
         .to_string();
         let url = format!("http://127.0.0.1:{}{path}", spec.endpoint.port);
-        let resp = self
-            .http
-            .post(&url)
-            .header("content-type", "application/json")
-            .body(body)
-            .send()
-            .await;
+        let request = self.http.post(&url).header("content-type", "application/json").body(body);
+        let request = match timeout {
+            Some(limit) => request.timeout(limit),
+            None => request,
+        };
+        let resp = request.send().await;
         match resp {
             Ok(r) if r.status().is_success() => Ok(()),
             Ok(r) => {

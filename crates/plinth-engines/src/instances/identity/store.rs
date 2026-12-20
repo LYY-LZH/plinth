@@ -260,15 +260,24 @@ fn check_prepared_fields(
     let model = resolve_model_identity(store.library(), &inst.model, &crate::adapter::NoProgress)
         .map_err(|e| e.message)?;
     let first = p.model.files.first().ok_or("missing prepared model")?;
-    if model.path.canonicalize().map_err(detail)? != first.canonicalize().map_err(detail)?
-        || model.sha256 != id.shards[0].sha256
-    {
+    // A library row can be a hard link to the CAS blob. Require the same
+    // physical file, not just a matching digest at a different path.
+    let same_path = model.path.canonicalize().map_err(detail)? == first.canonicalize().map_err(detail)?;
+    let same_input = same_path || (build.id == crate::EngineId::Basalt
+        && model.source == crate::instances::model::IdentitySource::ContentStore
+        && crate::manage::resolve_model(store.library(), &inst.model.library_id)
+            .map_err(|e| e.message)?.canonicalize().map_err(detail)? == first.canonicalize().map_err(detail)?
+        && plinth_runtime::filelock::identity_of(&model.path).map_err(detail)?
+            == plinth_runtime::filelock::identity_of(first).map_err(detail)?);
+    if !same_input || model.sha256 != id.shards[0].sha256 {
         return Err("prepared model differs from the selected library entry".into());
     }
     // Basalt converts the selected projector into the pack. It is an input even though
     // the serving command has no separate mmproj artifact.
+    let native_basalt = build.id == crate::EngineId::Basalt
+        && p.model.format == crate::contract::ModelFormat::BasaltPack;
     let basalt_projector = match (build.id, &o.mmproj) {
-        (crate::EngineId::Basalt, Some(MmprojChoice::File(path))) => Some(path),
+        (crate::EngineId::Basalt, Some(MmprojChoice::File(path))) if !native_basalt => Some(path),
         _ => None,
     };
     let inputs = p
@@ -289,7 +298,9 @@ fn check_prepared_fields(
         }
     }
     match (&id.vision, &o.mmproj) {
-        (Vision::Auto(_), None) | (Vision::Off, Some(MmprojChoice::Off)) => {}
+        (Vision::Auto(None), Some(MmprojChoice::File(_))) if native_basalt && id.vision_override => {}
+        (Vision::Auto(_), None) if !native_basalt || !id.vision_override => {}
+        (Vision::Off, Some(MmprojChoice::Off)) => {}
         (Vision::File(f), Some(MmprojChoice::File(path))) => {
             if p.artifacts.get("mmproj").is_some_and(|used| used != path) {
                 return Err("the prepared projector replaced the explicit file".into());

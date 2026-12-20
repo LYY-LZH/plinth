@@ -609,14 +609,15 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
         return Err(UiErr::new(Coded::new(Code::UpdateUnverified).with("build", info.latest_version.clone().unwrap_or_default()).with("via", via).with("has_token", false), &[]));
     }
     let host = engine::ensure_host(app, handle, &root).await?;
-    let workbench = if model_up && matches!(engine, EngineId::LlamaCpp | EngineId::Polystrata) {
+    let workbench = if model_up && matches!(engine, EngineId::LlamaCpp | EngineId::Polystrata | EngineId::Basalt) {
         engine::workbench::Restart::capture(app, &host).await?
     } else { None };
     let adopted_restart = if model_up && workbench.is_none() { adopted_restart_match(app, &host) } else { None };
     let has_restart = adopted_restart.is_some() || workbench.is_some();
     let previous_build = if has_restart { host.running().map(|run| run.build) } else { None };
     let mut old_pointer = if has_restart { plinth_engines::active::read(&EngLibrary::new(&root), engine) } else { None };
-    let stop_first = model_up && !(engine == EngineId::Polystrata && workbench.is_some());
+    let staged = matches!(engine, EngineId::Polystrata | EngineId::Basalt) && workbench.is_some();
+    let stop_first = model_up && !staged;
     if stop_first {
         mark_switching(app, handle, None)?;
     } else if let Some((_, page)) = &workbench {
@@ -629,7 +630,7 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
     let update_options = UpdateOptions { smoke_model: sample, ..Default::default() };
     #[cfg(test)]
     app.cross_test_gate("engupd.staging").await;
-    let res = if engine == EngineId::Polystrata {
+    let res = if staged {
         if let Some((plan, page)) = workbench.as_ref() {
             let plan = plan.clone();
             let (app, handle, id) = (app.clone(), handle.clone(), page.instance_id.clone());
@@ -829,7 +830,7 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
                 u.active_version = selected_version();
                 u.message = format!("{} The previous build was restored, but the adopted model could not start on it either: {why}", u.message);
             } else {
-                if engine == EngineId::Polystrata && workbench.is_some() {
+                if staged {
                     u.outcome = UpdateOutcome::Failed;
                     u.failed_step = Some("restart".into());
                     u.result = Coded::new(Code::UpdateSwitchFailed);

@@ -903,7 +903,6 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
             _ => None,
         }
     } else { None };
-    let mut basalt_watch = None;
     let basalt_report = match (q4, approved.as_ref(), model_id.as_deref()) {
         (Some(EngineId::Basalt), Some(inputs), Some(id)) => {
             let layer = super::instances::layer(app).map_err(fail)?;
@@ -913,11 +912,11 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
             if layer.routing && layer.lock.is_none() {
                 return Err(fail(ui(Code::InstanceInvalid, &[("detail", json!("Basalt gateway ownership changed"))], &[])));
             }
-            let Some((report, watch)) = basalt_approved::start(
+            let Some((report, watch, restart)) = basalt_approved::start(
                 &host, &layer, adapter_dyn.clone(), &model, checked_opts.as_ref().unwrap_or(&opts),
-                preset_id, profile_used.clone(), &facts, &root, id, inputs,
+                preset_id, profile_used.clone(), &facts, &root, id, inputs, None, &|| false,
             ).await.map_err(|u| fail_with(u, offer.clone()))? else { return Ok(()) };
-            basalt_watch = Some(watch);
+            adoption = Some((watch, restart));
             Some(report)
         }
         _ => None,
@@ -939,7 +938,7 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
         }
     };
     let guards = (library_guard, op_guard);
-    let _publication = if adoption.is_some() || basalt_watch.is_some() { Some(guards) } else { drop(guards); None };
+    let _publication = if adoption.is_some() { Some(guards) } else { drop(guards); None };
     if let Some(id) = model_id.as_deref() {
         last_good::record(app, &lib, id, &rep, &opts);
     }
@@ -1009,17 +1008,6 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
     }
     if let Some((watch, restart)) = adoption {
         workbench::watch_page(app, handle, &host, watch, restart).await?;
-    }
-    if let Some(watch) = basalt_watch {
-        let (view, _) = watch.runner.view_with_token();
-        spawn_adopted_page_watch(
-            app.clone(),
-            handle.clone(),
-            rep.status.id.clone(),
-            view.generation,
-            watch.runner,
-            watch.page_events,
-        );
     }
     let addr = app.gateway_addr.lock().unwrap().clone();
     app.log(handle, "info", "engines", format!("{name} is ready · {eng_label} · unified API http://{addr}/v1 · about {vram_used} MB of video memory"));

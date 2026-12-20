@@ -2690,6 +2690,9 @@ impl EngineAdapter for BasaltAdapter {
     }
 
     fn prepare(&self, plan: &PrepPlan, sink: &dyn Progress) -> Result<Prepared> {
+        // Report a vanished pinned projector even for a preview. Never fall back to a
+        // text-only conversion. Native packs use only their own embedded tower.
+        let projector = if plan.native_pack.is_none() { checked_projector(plan)? } else { None };
         // the files must be the ones the plan was approved for, before any derived folder is looked up or reused
         qwen4::check_approved_inputs(&self.library, plan)?;
         // The plan chose the native pack: it is read once here when its digest record was lost (or the file was
@@ -2699,7 +2702,6 @@ impl EngineAdapter for BasaltAdapter {
             let sha = model_digest::ensure(&self.library, "basalt native pack", pack, sink)?;
             return native_prepared(plan, pack, &sha);
         }
-        let projector = checked_projector(plan)?;
         let (dir, st) = self.pack_status_for(&plan.build, &plan.model, projector.as_deref())?;
         // a pack that is not there is converted; a pack that was checked under an older rule is kept and its checks run again. Either
         // way the pack is used only when the checks of the rule in force passed (`prepared_readonly` says so).

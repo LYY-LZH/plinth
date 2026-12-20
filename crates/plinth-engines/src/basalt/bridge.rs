@@ -91,6 +91,26 @@ impl BasaltLaunchPlan {
         sink: &dyn Progress,
         check_python: &dyn Fn(&InstalledBuild) -> crate::Result<Option<PathBuf>>,
     ) -> crate::Result<Self> {
+        Self::checked(library, adapter, instance, plan, approved, requested_vision, check_python,
+            || adapter.prepare(plan, sink))
+    }
+
+    /// An update may reuse a ready pack but never authorizes a new conversion.
+    pub fn resume_approved(
+        library: &Library, adapter: &dyn EngineAdapter, instance: &Instance,
+        plan: &PrepPlan, approved: &InputIdentity,
+    ) -> crate::Result<Self> {
+        Self::checked(library, adapter, instance, plan, approved, plan.options.mmproj.as_ref(),
+            &check_serve_start, || adapter.prepared_readonly(plan))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn checked(
+        library: &Library, adapter: &dyn EngineAdapter, instance: &Instance,
+        plan: &PrepPlan, approved: &InputIdentity, requested_vision: Option<&MmprojChoice>,
+        check_python: &dyn Fn(&InstalledBuild) -> crate::Result<Option<PathBuf>>,
+        prepare: impl FnOnce() -> crate::Result<crate::types::Prepared>,
+    ) -> crate::Result<Self> {
         if adapter.id() != EngineId::Basalt
             || plan.engine != EngineId::Basalt
             || instance.engine.id != EngineId::Basalt
@@ -116,7 +136,7 @@ impl BasaltLaunchPlan {
             check_python_path(path)?;
         }
 
-        let mut prepared = adapter.prepare(plan, sink)?;
+        let mut prepared = prepare()?;
         crate::qwen4::check_approved_inputs(library, plan)?;
         if prepared.engine != EngineId::Basalt || prepared.build != plan.build {
             return Err(invalid(
@@ -242,6 +262,11 @@ fn capture_identity(
         .collect::<crate::Result<Vec<_>>>()?;
     let effective_vision = prepared.options.mmproj.as_ref();
     let vision = match requested_vision {
+        // A manual choice requests vision from the native pack. Keep the override
+        // in the options but never capture the external file as an input.
+        Some(MmprojChoice::File(_)) if plan.native_pack.is_some() && effective_vision == requested_vision => {
+            Vision::Auto(None)
+        }
         None => match effective_vision {
             Some(MmprojChoice::File(path)) => {
                 let logical = model_logical_path(library, path)?;

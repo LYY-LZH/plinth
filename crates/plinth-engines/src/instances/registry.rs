@@ -1076,13 +1076,27 @@ impl InstanceRegistry {
         let mut entries = self.inner.entries.lock().await;
         let key = def.alias.clone();
         let claimed = super::claimed_ids(&def);
-        if entries.contains_key(&key) || self.store().exists(&key)
-            || self.snapshot().await.entries().iter().flat_map(MapEntry::ids)
+        let conflict = || mem_err(409, Code::InstanceAliasConflict, "approved launch alias is taken");
+        if self.store().exists(&key)
+            || self.snapshot().await.entries().iter().filter(|e| e.alias != key).flat_map(MapEntry::ids)
                 .any(|id| claimed.iter().any(|wanted| id_key(id) == id_key(wanted)))
         {
-            return Err(mem_err(409, Code::InstanceAliasConflict, "approved launch alias is taken"));
+            return Err(conflict());
         }
         let mut entry = Entry::new(def, self.inner.library.clone(), self.inner.ports.clone())?;
+        if let Some(old) = entries.get(&key) {
+            // The map lock prevents replacement. Only this attachment can reclaim
+            // its exact launch after process cleanup, never a live or stuck runner.
+            let _guard = old.lifecycle.try_lock().map_err(|_| conflict())?;
+            if !old.session.as_ref().is_some_and(|s| s.ptr_eq(&session))
+                || !same_launch_definition(&old.definition(), &entry.definition())
+                || !old.runner.failed_and_cleaned()
+            {
+                return Err(conflict());
+            }
+            old.queue.fail_all(QueueRefusal::Stopping);
+            self.store().publications.retire(&old.runner);
+        }
         entry.session = Some(session);
         let token = entry.runner.token();
         entries.insert(key, Arc::new(entry));

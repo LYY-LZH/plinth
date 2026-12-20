@@ -753,6 +753,69 @@ fn approved_projector_requires_its_own_lock_and_current_content() {
     assert!(fx.prepare_with(&|_| panic!("a stale choice reached Python")).is_err());
 }
 
+fn check_locked_model(fx: &Fixture, plan: &BasaltLaunchPlan) -> std::result::Result<(), String> {
+    let launch = InstanceLaunch {
+        engine: Arc::new(HelperBasalt(fx.engine())),
+        prepared: plan.prepared.clone(),
+        preset: fx.preset(),
+        hw: fx.hardware(),
+        locks: plinth_engines::mtp::lock_paths(&fx.plan.model.shards).unwrap(),
+        content: Some(plan.content.clone()),
+        ready_timeout: None,
+        poll_interval: None,
+    };
+    store::PublishedLaunch::check_workbench(
+        &InstanceStore::new(&fx.lib), &fx.instance, &launch, plan.identity(),
+    )
+}
+
+#[test]
+fn approved_basalt_accepts_the_library_hardlink_but_not_a_copy() {
+    use plinth_core::cas::{BlobEntry, Cas, Index, Storage};
+    let fx = Fixture::new();
+    let sha = fx.instance.model.sha256.clone().unwrap();
+    let cas = Cas::open(fx.lib.root().join("store")).unwrap();
+    let blob = cas.blob_path(&sha).unwrap();
+    std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+    std::fs::hard_link(&fx.model_path, &blob).unwrap();
+    let mut index = Index::default();
+    index.blobs.insert(sha, BlobEntry {
+        size: fx.plan.model.total_bytes, storage: Storage::Copy, added_unix: 0, manifests: Default::default(),
+    });
+    index.save_atomic(&fx.lib.root().join("store/index.json")).unwrap();
+    let plan = fx.prepare_with(&|_| Ok(None)).unwrap();
+    check_locked_model(&fx, &plan).unwrap();
+    std::fs::remove_file(&blob).unwrap();
+    std::fs::copy(&fx.model_path, &blob).unwrap();
+    assert!(check_locked_model(&fx, &plan).is_err());
+}
+
+#[test]
+fn approved_native_vision_needs_only_the_pack() {
+    let mut fx = Fixture::new();
+    let id = "owner/repo/main/native.basalt";
+    let pack = fx.lib.root().join("models").join(id);
+    std::fs::copy(&fx.pack_path, &pack).unwrap();
+    let model = plinth_engines::basalt::native_pack::model_files(&pack).unwrap();
+    fx.instance.model.library_id = id.into();
+    fx.instance.model.name = "native.basalt".into();
+    fx.instance.model.size_bytes = model.total_bytes;
+    fx.instance.model.sha256 = Some(model_digest::ensure(&fx.lib, "native", &pack, &NoProgress).unwrap());
+    fx.approved = qwen4::input_identity(&fx.lib, &model);
+    fx.plan.model = model.clone();
+    fx.plan.native_pack = Some(pack.clone());
+    fx.plan.input_identity = Some(fx.approved.clone());
+    fx.plan.options.mmproj = Some(MmprojChoice::File(pack.with_file_name("unused.gguf")));
+    fx.adapter.prepared.model = model;
+    fx.adapter.prepared.artifacts.insert("pack".into(), pack);
+    fx.adapter.prepared.options = fx.plan.options.clone();
+    let plan = fx.prepare_with(&|_| Ok(None)).unwrap();
+    assert!(plan.identity().vision_override);
+    assert!(matches!(plan.identity().vision, Vision::Auto(None)));
+    assert_eq!(plan.prepared.options.mmproj, fx.plan.options.mmproj);
+    check_locked_model(&fx, &plan).unwrap();
+}
+
 #[test]
 fn native_pack_and_foreign_formats_cannot_be_confused() {
     let fx = Fixture::new();

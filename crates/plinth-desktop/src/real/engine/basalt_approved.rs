@@ -52,6 +52,46 @@ async fn retire_route(
     Ok(())
 }
 
+type RestartRequest = workbench::Request<Arc<dyn EngineAdapter>>;
+
+fn active_build(req: &RestartRequest) -> Result<BuildRef, UiErr> {
+    let pointer = plinth_engines::active::read(&req.library, EngineId::Basalt)
+        .ok_or_else(|| changed("missing active Basalt build"))?;
+    req.route.installed().into_iter()
+        .find(|b| b.root.starts_with(req.library.root()) && plinth_engines::active::dir_name(b) == pointer.active)
+        .map(|b| b.build).ok_or_else(|| changed("the active Basalt build is unavailable"))
+}
+
+/// An engine update cannot approve another model, a new projector, or a conversion.
+pub(super) fn preflight(req: &RestartRequest, approved: &InputIdentity, expected: &str) -> Result<(), UiErr> {
+    let mut opts = req.opts.clone();
+    let build = active_build(req)?;
+    if build.version != expected {
+        return Err(changed("the active Basalt build changed during the update"));
+    }
+    opts.build = Some(build.clone());
+    let plan = req.route.plan_for_hardware(&req.model, &opts, &req.hw).map_err(|e| clean_error(&e))?;
+    if plan.build.build != build {
+        return Err(changed("the Basalt plan did not select the updated build"));
+    }
+    plinth_engines::qwen4::check_against_approved(approved, &plan).map_err(|e| clean_error(&e))?;
+    let ready = req.route.prepared_readonly(&plan).map_err(|e| clean_error(&e))?;
+    plinth_engines::basalt::bridge::bind_prepared(ready).map_err(|e| clean_error(&e))?;
+    Ok(())
+}
+
+pub(super) async fn resume(
+    req: &RestartRequest, host: &Arc<EngineHost>, layer: &Arc<Instances>, build: Option<BuildRef>,
+    approved: &InputIdentity, prior: &LaunchIdentity, cancelled: impl Fn() -> bool + Sync,
+) -> Result<Option<workbench::Outcome>, UiErr> {
+    let mut opts = req.opts.clone();
+    opts.build = Some(match build { Some(old) => old, None => active_build(req)? });
+    let hw = host.hardware_after_stop(&req.hw);
+    let result = start(host, layer, req.route.clone(), &req.model, &opts, req.preset,
+        req.profile.clone(), &hw, req.library.root(), &req.id, approved, Some(prior), &cancelled).await?;
+    Ok(result.map(|(report, watch, restart)| workbench::Outcome::Started(report, watch, restart)))
+}
+
 /// Prepare and publish one explicitly approved Basalt plan.
 ///
 /// The caller holds the host operation lock and the library switch guard. Validation and
@@ -70,10 +110,15 @@ pub(super) async fn start(
     root: &Path,
     model_id: &str,
     approved: &InputIdentity,
-) -> Result<Option<(RunReport, AdoptionWatch)>, UiErr> {
+    prior: Option<&LaunchIdentity>,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<(RunReport, AdoptionWatch, workbench::Restart)>, UiErr> {
     let lib = layer.library.clone();
     let expected_host = host.running().map(|r| r.generation);
     let resident = host.adopted_run();
+    if prior.is_some() && (expected_host.is_some() || resident.is_some() || host.supervisor.status().await.is_some()) {
+        return Err(UiErr::of(Coded::new(Code::SwitchBusy)));
+    }
     if !super::same_host_root(layer.library.root(), root) {
         return Err(changed(
             "the approved Basalt launch belongs to another library; nothing was started",
@@ -176,17 +221,21 @@ pub(super) async fn start(
         }
     }
     let locks = plinth_engines::mtp::lock_paths(&lock_paths).map_err(|e| clean_error(&e))?;
-    let plan_obj = BasaltLaunchPlan::prepare_approved(
-        &lib,
-        adapter.as_ref(),
-        &definition,
-        &plan,
-        approved,
-        plan.options.mmproj.as_ref(),
-        &NoProgress,
-    )
-    .map_err(|e| clean_error(&e))?;
+    let plan_obj = if prior.is_some() {
+        if launch_opts.build.as_ref() != Some(&plan.build.build) {
+            return Err(changed("the Basalt restart build changed"));
+        }
+        BasaltLaunchPlan::resume_approved(&lib, adapter.as_ref(), &definition, &plan, approved)
+    } else {
+        BasaltLaunchPlan::prepare_approved(&lib, adapter.as_ref(), &definition, &plan, approved,
+            plan.options.mmproj.as_ref(), &NoProgress)
+    }.map_err(|e| clean_error(&e))?;
     let identity: LaunchIdentity = plan_obj.identity().clone();
+    if prior.is_some_and(|old| old.shards != identity.shards || old.companions != identity.companions
+        || old.vision != identity.vision || (old.build == identity.build && old.artifacts != identity.artifacts))
+    {
+        return Err(changed("the approved Basalt restart inputs changed"));
+    }
     let prepared = plan_obj.prepared.clone();
     let engine = BasaltEngine::for_build_shared(adapter.clone(), &plan.build);
     let preset = adapter
@@ -227,6 +276,9 @@ pub(super) async fn start(
         }
         return Err(changed("the current Basalt publication no longer matches this approval"));
     }
+    if cancelled() {
+        return Ok(None);
+    }
     let token = registry.register_approved_session(definition.clone(), host)
         .await.map_err(|e| UiErr::of(e.coded()))?;
     let reserved = async {
@@ -255,6 +307,10 @@ pub(super) async fn start(
         }
     };
 
+    if cancelled() {
+        registry.retire_workbench(&alias, token).await;
+        return Ok(None);
+    }
     let adopt_engine = launch.engine.clone();
     let adopt_prepared = launch.prepared.clone();
     let adopt_preset = launch.preset.clone();
@@ -338,7 +394,12 @@ pub(super) async fn start(
         notes,
         options: adopt_prepared.options,
     };
-    Ok(Some((report, watch)))
+    let req = workbench::Request {
+        route: adapter, library: lib, id: model_id.to_owned(), model: model.clone(),
+        opts: opts.clone(), preset: preset_id, profile, hw: hw.clone(), shards: None,
+    };
+    let restart = workbench::Restart::basalt(adopted, req, approved.clone(), identity);
+    Ok(Some((report, watch, restart)))
 }
 
 #[cfg(test)]
@@ -540,6 +601,9 @@ mod tests {
         let selected = plinth_engines::vision::resolve(&path, choice.as_ref()).file;
         let approved = approval(&app, &lib, &path, &facts);
         assert_ne!(approved.id, auto.id);
+        let pinned = qeng::plan_blocking(&app, lib.root(), EngineId::Basalt, &path, &facts, None, &NoProgress)
+            .unwrap_or_else(|u| panic!("{}", u.plain()));
+        assert_eq!(qeng::approved_inputs(&json!({ "q4": pinned.json })).unwrap().id, approved.id);
         assert_eq!(approved.id, plinth_engines::qwen4::basalt_input_identity_now(&lib, &model, choice.as_ref()).id);
         // Only the explicitly chosen pack exists. Auto would ask for a different conversion.
         let adapter = BasaltAdapter::new(lib.clone());
@@ -625,7 +689,7 @@ mod tests {
         let approved = plinth_engines::qwen4::basalt_input_identity_now(lib, &model, opts.mmproj.as_ref());
         let _guard = host.operation().await;
         start(host, layer, Arc::new(BasaltAdapter::new(lib.clone())), &model, &opts, PresetId::Balanced,
-            None, &engine_facts(&blackwell_profile()), lib.root(), ID, &approved).await.map(|r| r.map(|v| v.0))
+            None, &engine_facts(&blackwell_profile()), lib.root(), ID, &approved, None, &|| false).await.map(|r| r.map(|v| v.0))
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -662,6 +726,41 @@ mod tests {
         assert_eq!(other.adopted_run(), Some(successor.clone()));
         assert_eq!(loopback_chat(other.gateway.addr().port(), &ad.alias).await.0, 200);
         other.stop_adopted_for_switch(&successor).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn crash_retry_requires_the_original_attachment_and_finished_cleanup() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (lib, _, _) = fixture(&t);
+        let layer = Arc::new(Instances::build(&lib, None, Arc::new(NeverLauncher), t.path(), true).unwrap());
+        let owner = test_host(&layer).await;
+        let first = test_start(&owner, &layer, 1024).await.unwrap().unwrap();
+        let ad = owner.adopted_run().unwrap();
+        let runner = layer.registry.runner_handle(&ad.alias).await.unwrap();
+        let mut events = runner.subscribe();
+        // The fixture exits outside the registry's normal stop path.
+        let _ = reqwest::Client::builder().no_proxy().build().unwrap()
+            .post(format!("http://127.0.0.1:{}/shutdown", first.status.port)).send().await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let plinth_engines::runner::RunnerEvent::Crashed { view } = events.recv().await.unwrap() {
+                    assert!(view.pid.is_none() && !view.cleanup_stuck);
+                    break;
+                }
+            }
+            while owner.adopted_run().is_some() {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        let foreign = test_host(&layer).await;
+        assert!(test_start(&foreign, &layer, 1024).await.is_err());
+        test_start(&owner, &layer, 1024).await.unwrap().unwrap();
+        let next = owner.adopted_run().unwrap();
+        assert_ne!(ad.runner_token(), next.runner_token());
+        assert!(owner.stop_adopted_for_switch(&ad).await.is_err());
+        assert_eq!(loopback_chat(owner.gateway.addr().port(), &next.alias).await.0, 200);
+        owner.stop_adopted_for_switch(&next).await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -777,6 +876,12 @@ mod tests {
         let adopted = host.adopted_run().expect("the host publishes the approved registry runner");
         let runner = layer.registry.runner_handle(&adopted.alias).await.expect("session runner");
         assert_eq!(adopted.runner_token(), runner.token());
+        let (restart, captured) = workbench::Restart::capture(&app, &host).await
+            .unwrap_or_else(|u| panic!("{}", u.plain())).expect("temporary Basalt update recovery");
+        assert_eq!(captured.instance_id, page.instance_id);
+        plinth_engines::active::write(&lib, EngineId::Basalt, "v0.8.0-cuda13", None, "fixture").unwrap();
+        assert!(restart.preflight_update_build("v0.8.1").is_err());
+        restart.preflight_update_build("v0.8.0").unwrap_or_else(|u| panic!("{}", u.plain()));
         assert_eq!(page.state, "running");
         assert_eq!(page.engine, "basalt");
         assert_eq!(page.alias, adopted.alias);

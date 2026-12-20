@@ -238,7 +238,10 @@ fn basalt_vision_choice(
     if engine != EngineId::Basalt || !basalt_conversion(model) {
         return Ok(None);
     }
-    match model_id {
+    // Commit-pinned plans can arrive without the row id. Resolve the same path
+    // as launch, while always giving an explicitly selected row priority.
+    let inferred = model_id.is_none().then(|| library_model_id(lib, lib.root(), model.first())).flatten();
+    match model_id.or(inferred.as_deref()) {
         Some(id) => plinth_engines::modelmeta::vision_choice(lib, id).map_err(|e| UiErr::of(e.coded())),
         None => Ok(None),
     }
