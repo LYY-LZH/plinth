@@ -41,6 +41,11 @@ static KNOWN_SECRETS: RwLock<Vec<String>> = RwLock::new(Vec::new());
 /// Shortest value that counts as a secret (a shorter one would blank ordinary words).
 const MIN_SECRET_LEN: usize = 8;
 
+#[cfg(test)]
+pub(super) fn is_tracked(value: &str) -> bool {
+    KNOWN_SECRETS.read().unwrap_or_else(|p| p.into_inner()).iter().any(|v| v == value)
+}
+
 /// Remember one secret value for redaction.
 pub fn track_secret(v: &str) {
     let v = v.trim();
@@ -279,6 +284,8 @@ pub async fn export(app: &Arc<App>, include_engine_log: bool) -> Result<Value, S
         track_secret(&t);
     }
     track_secrets(&app.settings());
+    // Register the credential for value redaction even before Settings has been opened.
+    let _ = super::byok::current();
     // the local management token never leaves this PC's Credential Manager, and no diagnostics file shows it
     if let Some(t) = super::hub::local_token() {
         track_secret(t.expose());

@@ -100,6 +100,9 @@ export const api = {
   audioHostStart: (req) => call('audio_host_start', req),
   audioHostStop: (req) => call('audio_host_stop', req),
   catalogRefresh: () => call('catalog_refresh'),
+  byok: () => call('byok_get'),
+  saveByok: (req) => call('byok_save', req),
+  deleteByok: (keyRef) => call('byok_delete', { keyRef }),
   settings: () => call('settings_get'),
   setSettings: (patch) => call('settings_set', { patch }),
   // The network check (0.1.8): probes every model/engine/update source and answers the rows and a suggested order.
