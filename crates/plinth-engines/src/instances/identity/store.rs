@@ -285,7 +285,21 @@ fn check_prepared(
     }
     check_files(&p.model.files, &id.shards)?;
     check_files(&p.model.companions, &id.companions)?;
-    check_files(o.draft_model.as_slice(), &id.draft)?;
+    if id.draft.len() > 1 && build.id == crate::EngineId::LlamaCpp {
+        let draft = crate::types::ModelFiles::from_gguf(
+            o.draft_model.as_deref().ok_or("missing draft")?,
+        ).map_err(detail)?;
+        check_files(&draft.shards, &id.draft)?;
+        for path in &draft.shards {
+            let file_id = plinth_runtime::filelock::identity_of(path).map_err(detail)?;
+            if !launch.locks.iter().any(|l| l.identity() == file_id
+                && l.kind() == plinth_runtime::filelock::LockKind::Start) {
+                return Err("unlocked draft shard".into());
+            }
+        }
+    } else {
+        check_files(o.draft_model.as_slice(), &id.draft)?;
+    }
     if let Artifacts::Derived { fingerprint, files } = &id.artifacts {
         if fingerprint != &p.fingerprint {
             return Err("conversion fingerprint changed".into());
@@ -307,6 +321,10 @@ pub(in crate::instances) struct Publications(Arc<Mutex<BTreeMap<String, Arc<Publ
 
 #[derive(Debug)]
 struct Publication {
+    // Auto offload is sized against pre-launch free memory. Rechecking a live
+    // session must reconstruct its argv with those facts, including on re-adoption.
+    session_hardware: Option<crate::HardwareFacts>,
+    session: Option<Weak<()>>,
     runner: Weak<InstanceRunner>,
     generation: u64,
     planned: Definition,
@@ -394,7 +412,10 @@ impl<'host> HostWatch<'host> {
         let publication = self.registry.store().publications.current(&self.alias)?;
         if !publication.recorded
             || publication.committed.load(Ordering::Relaxed) == 0
-            || self.previous.ptr_eq(&Arc::downgrade(&publication))
+            || match &publication.session {
+                Some(epoch) => !epoch.ptr_eq(&Arc::downgrade(&self._owner.epoch)),
+                None => self.previous.ptr_eq(&Arc::downgrade(&publication)),
+            }
         {
             return None;
         }
@@ -412,6 +433,47 @@ pub struct LiveGeneration<'host> {
 }
 
 impl LiveGeneration<'_> {
+    /// Publish only the exact, still-live temporary llama.cpp route on the same gateway.
+    /// All endpoint use stays inside the final generation guard. A stale or foreign
+    /// observation cannot publish a runner, even when the numeric generation repeats.
+    pub fn adopt_workbench(
+        self, host: &Arc<crate::host::EngineHost>, expected: Option<u64>,
+        expected_runner: crate::runner::RunnerToken,
+        launch: &InstanceLaunch, fresh: &LaunchIdentity, approved: &InputIdentity, now: &InputIdentity,
+    ) -> Option<crate::host::AdoptedRun> {
+        let proof = self.publication.upgrade()?;
+        let _owner = proof.session.as_ref()?.upgrade()?;
+        let runner = proof.runner.upgrade()?;
+        let token = crate::runner::RunnerToken { runner_id: runner.id(), generation: proof.generation };
+        if token != expected_runner {
+            return None;
+        }
+        let registry = self.registry;
+        let alias = proof.planned.instance().alias.clone();
+        let model_path = launch.prepared.model.first()?.to_owned();
+        let build = fresh.build.configured_build()?;
+        let mut options = launch.prepared.options.clone();
+        options.mmproj = Some(launch.prepared.artifacts.get("mmproj")
+            .cloned().map(MmprojChoice::File).unwrap_or(MmprojChoice::Off));
+        let hardware = proof.session_hardware.clone()?;
+        let mut adopted = None;
+        self.consume(launch, fresh, approved, now, |pid, port| {
+            let info = crate::host::RunInfo {
+                engine: fresh.build.id, build, commit: fresh.build.commit.clone(),
+                model_name: launch.prepared.model.name.clone(), model_path, options,
+                preset: launch.preset.id, hardware, origin: crate::host::LoadOrigin::Manual,
+                port, alias: alias.clone(), instance: String::new(), generation: 0,
+                ready_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default().as_millis() as i64,
+            };
+            adopted = host.adopt_confirmed(registry, info, expected, runner, token, pid)
+                .map(|generation| crate::host::AdoptedRun {
+                    generation, alias, runner_generation: token.generation, runner_id: token.runner_id,
+                });
+        })?;
+        adopted
+    }
+
     /// On a blocking thread, supply a freshly resolved, approved preparation
     /// with its input locks. None means unconfirmed: keep the ordinary user
     /// start path available. The callback must be short and synchronous. Do
@@ -438,7 +500,7 @@ impl LiveGeneration<'_> {
         // the runner's canonicalization before comparing argv, env and files.
         let mut spec = launch
             .engine
-            .launch(&launch.prepared, &launch.preset, &launch.hw, port)
+            .launch(&launch.prepared, &launch.preset, proof.session_hardware.as_ref().unwrap_or(&launch.hw), port)
             .ok()?;
         spec.executable = spec.validate(&launch.prepared.build.build_dir, port).ok()?;
         let dir = store.library().root().join(&run.run_dir);
@@ -446,11 +508,18 @@ impl LiveGeneration<'_> {
             if !proof.runner.ptr_eq(&Arc::downgrade(runner)) {
                 return None;
             }
-            check_legacy_paths(store, &expected.alias).ok()?;
-            let _writer = store.lock_write().ok()?;
-            if store.get(&expected.alias).ok()? != *expected {
-                return None;
-            }
+            // A temporary entry has no disk definition. with_current_plan has
+            // already checked the full entry under the registry lifecycle lock.
+            let _writer = if proof.session.is_none() {
+                check_legacy_paths(store, &expected.alias).ok()?;
+                let writer = store.lock_write().ok()?;
+                if store.get(&expected.alias).ok()? != *expected {
+                    return None;
+                }
+                Some(writer)
+            } else {
+                None
+            };
             let active = store.publications.0.lock().ok()?;
             if !Arc::ptr_eq(active.get(&expected.alias)?, &proof) {
                 return None;
@@ -477,6 +546,8 @@ impl PublishedLaunch {
         generation: u64,
         mut planned: Definition,
         diagnostics: Option<Instance>,
+        session: Option<Weak<()>>,
+        hardware: &crate::HardwareFacts,
     ) -> Self {
         // Only the registry's locked compare-and-update may supply the
         // first-shard hash and launch diagnostics for this exact plan.
@@ -485,6 +556,8 @@ impl PublishedLaunch {
             record.instance = stored;
         }
         let publication = Arc::new(Publication {
+            session_hardware: session.as_ref().map(|_| hardware.clone()),
+            session,
             runner: Arc::downgrade(runner),
             generation,
             planned,
@@ -549,6 +622,40 @@ impl PublishedLaunch {
         approved: &InputIdentity,
         now: &InputIdentity,
     ) -> Result<Self, ManageError> {
+        Self::start_checked(registry, expected, launch, identity, approved, now, None).await
+    }
+
+    /// Use the token returned by registration, never a new lookup by alias.
+    pub async fn start_workbench(
+        registry: &InstanceRegistry,
+        registered: crate::runner::RunnerToken,
+        expected: &Instance,
+        launch: InstanceLaunch,
+        identity: LaunchIdentity,
+        approved: &InputIdentity,
+        now: &InputIdentity,
+    ) -> Result<Self, ManageError> {
+        Self::start_checked(registry, expected, launch, identity, approved, now, Some(registered)).await
+    }
+
+    /// Preflight a replacement while the resident and the new input locks are
+    /// still held. The actual start repeats these checks under its own token.
+    pub fn check_workbench(
+        store: &InstanceStore, instance: &Instance, launch: &InstanceLaunch, identity: &LaunchIdentity,
+    ) -> Result<(), String> {
+        check_legacy_paths(store, &instance.alias)?;
+        check_prepared(store, instance, launch, identity)
+    }
+
+    async fn start_checked(
+        registry: &InstanceRegistry,
+        expected: &Instance,
+        launch: InstanceLaunch,
+        identity: LaunchIdentity,
+        approved: &InputIdentity,
+        now: &InputIdentity,
+        session: Option<crate::runner::RunnerToken>,
+    ) -> Result<Self, ManageError> {
         let invalid = |reason: String| ManageError::new(409, Code::InstanceInvalid, reason);
         let planned =
             Definition::record(expected.clone(), identity, approved, now).map_err(invalid)?;
@@ -558,6 +665,13 @@ impl PublishedLaunch {
             let id = planned.identity().expect("fresh record");
             check_legacy_paths(&store, &inst.alias)?;
             check_prepared(&store, inst, &launch, id)?;
+            if session.is_some() {
+                // Only a real workbench start asks the build. Rechecking a
+                // publication reads these answers with its original hardware.
+                launch.engine.device_set(&launch.prepared, &launch.hw);
+                // The lifecycle guard compares the exact entry and runner below.
+                return Ok((launch, planned));
+            }
             let disk = store.get(&inst.alias).map_err(|e| e.message)?;
             if disk.created_at != inst.created_at
                 || disk.model != inst.model
@@ -578,9 +692,18 @@ impl PublishedLaunch {
                 launch.arguments(),
                 Some(expected),
                 Some(planned),
+                session,
             )
             .await?;
         receipt.ok_or_else(|| invalid("the runner did not publish this launch".into()))
+    }
+
+    /// The runner that actually published, never the generation found by a later lookup.
+    pub fn token(&self) -> Option<crate::runner::RunnerToken> {
+        Some(crate::runner::RunnerToken {
+            runner_id: self.publication.runner.upgrade()?.id(),
+            generation: self.publication.generation,
+        })
     }
 
     pub fn outcome(&self) -> &RunnerOutcome {
@@ -601,6 +724,22 @@ impl PublishedLaunch {
         let planned = &publication.planned;
         let before = planned.instance();
         planned.recheck(before, fresh, now)?;
+        if let Some(epoch) = &publication.session {
+            // No schema-one record and no sidecar for a temporary route. Commit
+            // only in this owning gateway's live publication, never on disk.
+            let _owner = epoch.upgrade().ok_or("gateway detached")?;
+            let active = store.publications.0.lock().map_err(detail)?;
+            if !publication.recorded
+                || !active.get(&before.alias).is_some_and(|p| Arc::ptr_eq(p, &publication))
+                || publication.committed.load(Ordering::Relaxed) >= sequence
+            {
+                return Err("workbench publication changed".into());
+            }
+            let _guard = runner.publication_guard(publication.generation)
+                .ok_or("workbench runner changed")?;
+            publication.committed.store(sequence, Ordering::Relaxed);
+            return Ok(());
+        }
         let path = location(&store, &before.alias)?;
         let _lock = store.lock_write().map_err(|e| e.message)?;
         let mut disk = store.get(&before.alias).map_err(|e| e.message)?;

@@ -70,6 +70,8 @@ pub struct Instances {
     pub library: Library,
     pub store: InstanceStore,
     pub registry: InstanceRegistry,
+    /// Only the last desktop workbench publication can participate in update recovery.
+    pub(super) workbench: std::sync::Mutex<Option<super::engine::workbench::Restart>>,
     /// The eager migration's outcome (section 6.3). Reported, never swallowed: nothing to migrate is normal.
     pub migration: Migration,
     /// Whether this host handed the registry to the gateway (the switch above). Off in this release.
@@ -185,6 +187,7 @@ impl Instances {
             library: library.clone(),
             store: attached.store,
             registry: attached.registry,
+            workbench: Default::default(),
             migration: Migration::of(attached.migration),
             routing: true,
             routing_source: routing_source(),
@@ -207,6 +210,7 @@ impl Instances {
             library: library.clone(),
             store,
             registry,
+            workbench: Default::default(),
             migration: Migration::of(migration),
             routing: false,
             routing_source: routing_source(),
@@ -336,6 +340,13 @@ pub async fn list(inst: &Instances) -> Result<Value, UiErr> {
     for def in &listed.instances {
         let live = inst.registry.get(&def.alias).await;
         rows.push(row(def, live.as_ref()));
+    }
+    if inst.routing {
+        for live in inst.registry.list().await {
+            if inst.registry.is_workbench(&live.definition.alias).await {
+                rows.push(row(&live.definition, Some(&live)));
+            }
+        }
     }
     for file in &listed.unusable {
         rows.push(json!({
@@ -622,6 +633,10 @@ pub async fn subscribe_adoption(inst: &Instances, alias: &str) -> Option<Adoptio
 /// `POST /plinth/v1/instances/<alias>/stop`: waits for the runner's cleanup, like `Supervisor::stop`. Stopping one
 /// that is already stopped is not an error; an alias nothing declares is `instance_unknown`.
 pub async fn stop(inst: &Instances, alias: &str) -> Result<Value, UiErr> {
+    if inst.registry.is_workbench(alias).await {
+        let token = runner_token(inst, alias).await.ok_or_else(|| invalid("workbench", "runner disappeared".into()))?;
+        return stop_generation(inst, alias, token).await;
+    }
     let definition = definition(inst, alias)?;
     let outcome = inst.registry.stop(&definition.alias).await.map_err(managed)?;
     if let Some(failure) = &outcome.error {
@@ -639,12 +654,15 @@ pub async fn runner_token(inst: &Instances, alias: &str) -> Option<plinth_engine
 /// replacement, or a runner removed and recreated with the same numeric generation, is left
 /// running and reported as a refusal instead of being stopped by an old workspace selection.
 pub async fn stop_generation(inst: &Instances, alias: &str, token: plinth_engines::runner::RunnerToken) -> Result<Value, UiErr> {
-    let definition = definition(inst, alias)?;
-    let outcome = inst.registry.stop_generation(&definition.alias, token).await.map_err(managed)?;
+    let session = inst.registry.is_workbench(alias).await;
+    if !session {
+        definition(inst, alias)?;
+    }
+    let outcome = inst.registry.stop_generation(alias, token).await.map_err(managed)?;
     if let Some(failure) = &outcome.error {
         return Err(cleanup_failure(managed(failure.manage_error())));
     }
-    row_after(inst, &definition.alias).await
+    row_after(inst, alias).await
 }
 
 /// A failed cleanup is reported as `stop_failed` with the runner's own detail (for example a
@@ -684,8 +702,12 @@ pub async fn restart(inst: &Instances, alias: &str) -> Result<Value, UiErr> {
 /// `stdout.log`, the supervisor's own reader) plus the folder itself, so a person can open the whole file
 /// (section 2.5).
 pub async fn logs(inst: &Instances, alias: &str, lines: usize) -> Result<Value, UiErr> {
-    let definition = definition(inst, alias)?;
-    let live = inst.registry.get(&definition.alias).await;
+    let live = inst.registry.get(alias).await;
+    let definition = if inst.registry.is_workbench(alias).await {
+        live.as_ref().ok_or_else(|| invalid("workbench", "runner disappeared".into()))?.definition.clone()
+    } else {
+        definition(inst, alias)?
+    };
     let lines = if lines == 0 { DEFAULT_LOG_LINES } else { lines.min(MAX_LOG_LINES) };
     // The run this launch wrote, else the last one the record remembers; `last_run.run_dir` is library-relative.
     let dir = live.as_ref().and_then(|l| l.view.run_dir.clone()).or_else(|| definition.last_run.as_ref().map(|r| inst.library.root().join(&r.run_dir)));
