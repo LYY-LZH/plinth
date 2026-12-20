@@ -94,6 +94,14 @@ pub(super) async fn resume(
     Ok(result.map(|(report, watch, restart)| workbench::Outcome::Started(report, watch, restart)))
 }
 
+// An update may change the build, never the client-facing name of the
+// approved session. A withdrawn or edited name needs a fresh launch.
+fn restart_alias(opts: &LaunchOptions, previous: Option<&str>) -> Result<String, UiErr> {
+    previous.filter(|name| opts.alias.as_deref() == Some(*name))
+        .map(str::to_owned)
+        .ok_or_else(|| changed("the approved Basalt route changed before restart"))
+}
+
 /// Prepare and publish one explicitly approved Basalt plan.
 ///
 /// The caller holds the host operation lock and the library switch guard. Validation and
@@ -149,10 +157,13 @@ pub(super) async fn start(
         "tuning": opts.tuning,
     }))
     .unwrap_or_else(|_| approved.id.clone());
-    let alias = format!(
-        "basalt-approved-{}",
-        &plinth_core::hash::sha256_bytes(seed.as_bytes())[..16]
-    );
+    let alias = match prior {
+        Some(old) => restart_alias(opts, old.effective.alias.as_deref())?,
+        None => format!(
+            "basalt-approved-{}",
+            &plinth_core::hash::sha256_bytes(seed.as_bytes())[..16]
+        ),
+    };
     let mut launch_opts = opts.clone();
     launch_opts.alias = Some(alias.clone());
 
@@ -399,7 +410,7 @@ pub(super) async fn start(
     };
     let req = workbench::Request {
         route: adapter, library: lib, id: model_id.to_owned(), model: model.clone(),
-        opts: opts.clone(), preset: preset_id, profile, hw: hw.clone(), shards: None,
+        opts: launch_opts, preset: preset_id, profile, hw: hw.clone(), shards: None,
     };
     let restart = workbench::Restart::basalt(adopted, req, approved.clone(), identity);
     Ok(Some((report, watch, restart)))
@@ -641,6 +652,18 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn regression_selected_over_sibling() {
         choice_case(MmprojSetting::File { file: "local/other/main/mmproj-F16.gguf".into() }).await;
+    }
+
+    #[test]
+    fn restart_requires_the_same_client_route_even_when_the_build_changes() {
+        let name = "basalt-approved-session";
+        let mut opts = LaunchOptions { alias: Some(name.into()), ..Default::default() };
+        assert_eq!(restart_alias(&opts, Some(name)).unwrap(), name);
+        assert!(restart_alias(&opts, None).is_err());
+        opts.alias = Some("basalt-approved-renamed".into());
+        assert!(restart_alias(&opts, Some(name)).is_err());
+        opts.alias = None;
+        assert!(restart_alias(&opts, Some(name)).is_err());
     }
 
     #[test]

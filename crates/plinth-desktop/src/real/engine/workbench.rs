@@ -420,6 +420,13 @@ impl Restart {
         let restart = layer.workbench.lock().unwrap().clone().filter(|r| r.ad == ad)
             .ok_or_else(|| changed("workbench restart ownership changed"))?;
         let page = app.instance.lock().unwrap().clone();
+        if let RestartRequest::Basalt(req) = &restart.req {
+            if page.alias != ad.alias || req.opts.alias.as_ref() != Some(&ad.alias)
+                || restart.identity.effective.alias.as_ref() != Some(&ad.alias)
+            {
+                return Err(changed("the approved Basalt route changed before the update"));
+            }
+        }
         if page.instance_id != adopted_page_token(&ad) || host.adopted_run().as_ref() != Some(&ad) {
             return Err(UiErr::of(Coded::new(Code::SwitchBusy)));
         }
