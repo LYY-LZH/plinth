@@ -363,3 +363,114 @@ fn cross_volume_import_and_cli_split_row_use_the_same_source() {
     fs::remove_file(report.model_dir.join(IMPORT_SIDECAR)).unwrap();
     assert!(spec(&p, 18124).is_err());
 }
+
+#[cfg(target_os = "linux")]
+async fn referenced_with_blob(
+    source: &Path,
+) -> (Fixture, InstanceRegistry, PathBuf, PathBuf, Plan, Definition) {
+    use std::os::unix::fs::MetadataExt;
+    let (f, _, registry) = cas_fixture();
+    let named = f.dir.join("stored.gguf");
+    let source = &source.join("external");
+    fs::create_dir(source).unwrap();
+    let file = source.join("stored.gguf");
+    fs::copy(&named, &file).unwrap();
+    assert_ne!(file.metadata().unwrap().dev(), named.metadata().unwrap().dev());
+    let library = plinth_runtime::library::Library::open(f.lib.root()).unwrap();
+    let report = library.import_folder(source, &plinth_runtime::progress::NullSink).unwrap();
+    assert_eq!(report.bytes_referenced, file.metadata().unwrap().len());
+    let record = report.model_dir.join(IMPORT_SIDECAR);
+    assert!(record.is_file());
+    let tokenizer = f.dir.join("tokenizer");
+    fs::create_dir_all(&tokenizer).unwrap();
+    fs::write(tokenizer.join("vocab.json"), b"{}").unwrap();
+    let model = ModelFiles::from_gguf(&file).unwrap();
+    let request = || {
+        let mut r = f.request(&model, Source::Direct {
+            arch: "example".into(), entry: Entry::Model, tokenizer: tokenizer.clone(), family: None,
+        });
+        r.package.package = Package::Engine;
+        r
+    };
+    let mut r = request();
+    r.instance.model.library_id = crate::manage::model_id_of_file(&f.lib, &file).unwrap();
+    r.instance.model.sha256 = crate::model_digest::known(&f.lib, &file);
+    select_row(&f, &mut r);
+    let cached = crate::instances::resolve_model_identity(&f.lib, &r.instance.model, &NoProgress).unwrap();
+    assert_eq!(cached.source, crate::instances::IdentitySource::ContentStore);
+    assert_eq!(sha256_file(&cached.path).unwrap(), sha256_file(&file).unwrap());
+    assert_ne!(cached.path.metadata().unwrap().dev(), file.metadata().unwrap().dev());
+    r.instance = registry.create(r.instance).await.unwrap();
+    let mut fresh = request();
+    fresh.instance = r.instance.clone();
+    let approved = r.plan(&f.lib).unwrap().definition().unwrap();
+    let plan = fresh.plan(&f.lib).unwrap();
+    plan.check_approval(&approved).unwrap();
+    assert_eq!(plan.launch.prepared.model.first(), Some(&file));
+    assert!(crate::mtp::maintenance_lock(&file).is_err());
+    assert!(crate::mtp::maintenance_lock(&record).is_err());
+    (f, registry, file, record, plan, approved)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn referenced_gguf_publishes_the_approved_source_despite_a_matching_blob() {
+    let source = tempfile::tempdir_in("/dev/shm").unwrap();
+    let (f, registry, file, record, plan, approved) = referenced_with_blob(source.path()).await;
+    let published = plan.start_approved(&registry, &approved).await.unwrap();
+    let token = published.token().unwrap();
+    let spec = registry.published_spec("agent", token).await.unwrap();
+    let locked = crate::mtp::maintenance_lock(&file).is_err()
+        && crate::mtp::maintenance_lock(&record).is_err();
+    registry.stop_generation("agent", token).await.unwrap();
+    assert!(locked);
+    let cfg: Value = serde_json::from_str(&spec.files[0].contents).unwrap();
+    assert!(cfg["args"].as_array().unwrap().windows(2)
+        .any(|args| args == [json!("--model"), json!(file)]));
+    assert!(f._tmp.path().join("python.started").exists());
+    assert!(registry.published_port("agent").await.is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn referenced_gguf_with_cached_bytes_refuses_drift_before_start() {
+    for change in [
+        "unregistered", "redirect", "record", "replace", "shadow", "binding", "proof",
+        "source lock", "record lock",
+    ] {
+        let source = tempfile::tempdir_in("/dev/shm").unwrap();
+        let (f, registry, file, record, mut plan, approved) =
+            referenced_with_blob(source.path()).await;
+        let copy = source.path().join("copy.gguf");
+        fs::copy(&file, &copy).unwrap();
+        match change {
+            "unregistered" => fs::remove_file(&record).unwrap(),
+            "redirect" => plan.launch.prepared.model.files[0] = copy,
+            "record" => {
+                let bytes = fs::read(&record).unwrap();
+                fs::rename(&record, record.with_extension("old")).unwrap();
+                fs::write(&record, bytes).unwrap();
+            }
+            "replace" => fs::rename(&copy, &file).unwrap(),
+            "shadow" => {
+                fs::copy(&file, record.with_file_name("stored.gguf")).unwrap();
+            }
+            "binding" => {
+                let mut side: ImportSidecar =
+                    serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+                side.referenced[0].absolute = copy;
+                fs::write(&record, serde_json::to_vec(&side).unwrap()).unwrap();
+            }
+            "proof" => plan.launch.content = None,
+            "source lock" | "record lock" => {
+                let path = if change == "source lock" { &file } else { &record };
+                let id = plinth_runtime::filelock::identity_of(path).unwrap();
+                plan.launch.locks.retain(|lock| lock.identity() != id);
+            }
+            _ => unreachable!(),
+        }
+        assert!(plan.start_approved(&registry, &approved).await.is_err(), "{change}");
+        assert!(!f._tmp.path().join("python.started").exists(), "{change}");
+        assert!(registry.published_port("agent").await.is_none(), "{change}");
+    }
+}
