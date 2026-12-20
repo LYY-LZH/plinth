@@ -48,7 +48,7 @@ fn file_kind(role: plinth_core::native::PackRole) -> &'static str {
 
 pub(super) fn is_weights(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    n.ends_with(".gguf") || n.ends_with(".safetensors") || n.ends_with(".strata") || n.ends_with(".basalt")
+    n.ends_with(".gguf") || n.ends_with(".safetensors") || n.ends_with(".strata") || n.ends_with(".basalt") || n.ends_with(".ninfer")
 }
 
 /// The engine that reads a native pack, from the pack's own extension: only Strata reads a `.strata` pack, and only Basalt a
@@ -1737,13 +1737,20 @@ pub async fn listed_probe(app: &Arc<App>, repo: &str, revision: Option<&str>, fi
 /// be shown independently of whether all its shards are ready to launch.
 async fn probe_file(repo: &str, path: PathBuf) -> Result<Value, String> {
     let p2 = path.clone();
-    // A native pack has no GGUF header: its facts come from `ModelFiles::open`, and what it states about the context
-    // comes from the pack's own `meta` section (`basalt::pack_meta`). A GGUF keeps its own header reading, and its
-    // context and rope keys are read by `gguf_meta` (metadata only: it is not part of the pack identity's digest).
-    let (facts, ctx) = tokio::task::spawn_blocking(move || -> Result<(plinth_engines::gguf::GgufFacts, plinth_engines::context::ContextFacts), String> {
+    // A native pack has no GGUF header: its facts come from `ModelFiles::open`. The context comes from the
+    // pack's own `meta` section for Basalt, and from the NInfer pack header for `.ninfer`; its `mtp` and
+    // `vision` components are reported so the parameters screen previews only what the pack carries. A GGUF
+    // keeps its own header reading, and its context and rope keys are read by `gguf_meta` (metadata only: it
+    // is not part of the pack identity's digest).
+    let (facts, ctx, mtp, vision) = tokio::task::spawn_blocking(move || -> Result<(plinth_engines::gguf::GgufFacts, plinth_engines::context::ContextFacts, Option<bool>, Option<bool>), String> {
         use plinth_engines::context::{ContextFacts, ContextSource, RopeScaling};
-        if plinth_engines::EngineId::for_native_pack(&p2).is_some() {
+        if let Some(id) = plinth_engines::EngineId::for_native_pack(&p2) {
             let m = super::qeng::model_files(&p2).map_err(|e| e.plain())?;
+            if id == plinth_engines::EngineId::Ninfer {
+                let (has_vision, has_mtp) = plinth_engines::ninfer::model_components(&m);
+                let ctx = ContextFacts::new(m.facts.context_length, RopeScaling::default(), ContextSource::NativePackHeader);
+                return Ok((m.facts, ctx, Some(has_mtp), Some(has_vision)));
+            }
             let ctx = match plinth_engines::basalt::pack_meta::facts(&p2) {
                 Some(f) => ContextFacts::new(
                     f.context_length,
@@ -1752,11 +1759,11 @@ async fn probe_file(repo: &str, path: PathBuf) -> Result<Value, String> {
                 ),
                 None => ContextFacts::unknown(),
             };
-            Ok((m.facts, ctx))
+            Ok((m.facts, ctx, None, None))
         } else {
             let f = plinth_engines::gguf::read_facts(&p2).map_err(|e| errors::from_engines(&e).plain())?;
             let ctx = plinth_engines::gguf_meta::read_meta(&p2).map_or_else(ContextFacts::unknown, |m| ContextFacts::of_gguf(&m, ContextSource::GgufHeader));
-            Ok((f, ctx))
+            Ok((f, ctx, None, None))
         }
     }).await.map_err(|e| e.to_string())??;
     Ok(json!({
@@ -1770,6 +1777,7 @@ async fn probe_file(repo: &str, path: PathBuf) -> Result<Value, String> {
         "ctx_rope_scaling": if ctx.rope.is_active() { json!({ "kind": ctx.rope.kind, "factor": ctx.rope.factor, "original_context": ctx.rope.original_context }) } else { Value::Null },
         "experts": match (facts.expert_count, facts.expert_used_count) { (Some(a), Some(b)) if a > 1 => json!([a, b]), _ => Value::Null },
         "chat_template": facts.has_chat_template, "header_bytes_read": 0, "weights_downloaded_bytes": 0,
+        "mtp": mtp, "vision": vision,
         "supported": facts.architecture.as_deref().map(|a| plinth_hub::compat::LlamaCppBuild::pinned().supports(a)).unwrap_or(false),
         "support_source": Coded::new(Code::ProbeSupportLocal).with("tag", plinth_hub::compat::LlamaCppBuild::pinned().tag.clone()),
     }))
@@ -4486,7 +4494,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&probe);
     }
 
-    /// Devin new 0002 resolver half: an explicit local filename without a row id must match the
+/// Devin new 0002 resolver half: an explicit local filename without a row id must match the
     /// exact listed file only — a near quantisation, a backup prefix, another path or ambiguous
     /// duplicate basename is refused; case-insensitive exact/path-qualified hits still resolve,
     /// and the unspecified-file recommendation is unchanged.
@@ -4583,5 +4591,19 @@ mod tests {
         let lead_id = format!("{lead_repo}/imported/ Model.gguf");
         assert_eq!(vision_model_path(&root, lead_repo, None, " Model.gguf", Some(&lead_id)), Some(lead_file),
             "a leading space in the filename is preserved by the vision lookup");
+    }
+
+    #[test]
+    fn a_ninfer_file_is_listed_in_the_desktop_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let rev = root.join("models/local/NInfer-Demo/imported");
+        write(&rev.join("demo-Q4_K_M.ninfer"), b"NINFER\0\0");
+        let rows = list(root);
+        let row = rows.iter().find(|r| r["repo"] == "local/NInfer-Demo").unwrap_or_else(|| panic!("NInfer model missing from desktop library listing: {rows:?}"));
+        let file = &row["files"][0];
+        assert_eq!(file["name"], "demo-Q4_K_M.ninfer");
+        assert_eq!(file["kind"], "model");
+        assert_eq!(file["id"], "local/NInfer-Demo/imported/demo-Q4_K_M.ninfer");
     }
 }

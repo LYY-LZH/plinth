@@ -230,7 +230,7 @@ fn collect(root: &Path, out: &mut Vec<LibraryModel>) {
             let lower = name.to_ascii_lowercase();
             // A family's companions are never models of their own (issues #75, #94, #163): a GGUF projector, a
             // `*-MTP.gguf` draft layer, a native pack's `Vision`/`MTP` companion.
-            if !(lower.ends_with(".gguf") || lower.ends_with(".basalt")) || is_projector_file(&lower) || plinth_runtime::gguf_peek::is_companion(&file.absolute) {
+            if !(lower.ends_with(".gguf") || lower.ends_with(".basalt") || lower.ends_with(".strata") || lower.ends_with(".ninfer")) || is_projector_file(&lower) || plinth_runtime::gguf_peek::is_companion(&file.absolute) {
                 continue;
             }
             let (shards, size) = match shard_of(name) {
@@ -391,7 +391,7 @@ fn check_id(id: &str) -> Result<(), ManageError> {
 }
 
 fn is_model_name(path: &str) -> bool {
-    Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf") || e.eq_ignore_ascii_case("basalt") || e.eq_ignore_ascii_case("strata"))
+    Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf") || e.eq_ignore_ascii_case("basalt") || e.eq_ignore_ascii_case("strata") || e.eq_ignore_ascii_case("ninfer"))
 }
 
 /// The file behind an auxiliary library id (a structured DFlash2 drafter pack/sidecar): the same safe resolution as
@@ -487,6 +487,7 @@ pub fn library_factory(lib: Library) -> AdapterFactory {
         let dl: Arc<dyn crate::download::Downloader> = Arc::new(dl);
         Ok(match id {
             EngineId::LlamaCpp => Arc::new(crate::llama_cpp::LlamaCppAdapter::new(lib.clone(), dl)) as Arc<dyn EngineAdapter>,
+            EngineId::Ninfer => Arc::new(crate::ninfer::NinferAdapter::new(lib.clone())) as Arc<dyn EngineAdapter>,
             EngineId::Strata => Arc::new(crate::strata::StrataAdapter::new(lib.clone()).with_downloader(dl)) as Arc<dyn EngineAdapter>,
             EngineId::Polystrata => Arc::new(crate::polystrata::PolyStrataAdapter::new(lib.clone()).with_downloader(dl)) as Arc<dyn EngineAdapter>,
             EngineId::Basalt => Arc::new(crate::basalt::BasaltAdapter::new(lib.clone()).with_downloader(dl)) as Arc<dyn EngineAdapter>,

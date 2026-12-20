@@ -324,6 +324,9 @@ pub fn card_from_probe(app: &Arc<App>, root: &std::path::Path, rep: &ProbeReport
         let file = &candidate.file;
         // A tree entry whose name is not a native pack is skipped: a malformed card must not panic the UI.
         let Some(id) = native_hub::engine(&file.path) else { continue };
+        if id == EngineId::Ninfer {
+            continue;
+        }
         let pack = native_hub::candidate(rep, file).and_then(|pack| {
             native_hub::support(app, root, facts, &file.path, id)?;
             Ok(pack)
@@ -349,7 +352,7 @@ pub fn card_from_probe(app: &Arc<App>, root: &std::path::Path, rep: &ProbeReport
     let verified = verdict_v["verified"] == true;
     // Best first, llama.cpp last ([`plinth_engines::recommend`]): the same order the prepare screen and the Studio use.
     let fields = if let Some(m) = model {
-        engine_fields(&engine_order(app, root, facts, &ModelShape { architecture: Some(m.architecture.clone()), native_pack: false, basalt_pack: false }))
+        engine_fields(&engine_order(app, root, facts, &ModelShape { architecture: Some(m.architecture.clone()), native_pack: false, basalt_pack: false, ninfer_pack: false }))
     } else {
         let engine = files[rec]["native_engine"].as_str().filter(|_| verdict_v["level"] != "unsupported");
         json!({ "engines": engine.into_iter().collect::<Vec<_>>(), "engine_default": engine, "engine_order": [] })
@@ -410,7 +413,7 @@ pub fn card_from_entry(app: &Arc<App>, root: &std::path::Path, e: &CatalogEntry,
     let params_b = (e.parameters as f64 / 1e7).round() / 100.0;
     let moe = e.experts.unwrap_or(0) > 1;
     // Best first, llama.cpp last ([`plinth_engines::recommend`]), the same order the live probe gives a card.
-    let fields = engine_fields(&engine_order(app, root, facts, &ModelShape { architecture: Some(e.architecture.clone()), native_pack: false, basalt_pack: false }));
+    let fields = engine_fields(&engine_order(app, root, facts, &ModelShape { architecture: Some(e.architecture.clone()), native_pack: false, basalt_pack: false, ninfer_pack: false }));
     json!({
         "repo": e.repo, "name": card_name(&e.repo), "author": e.repo.split('/').next().unwrap_or(""),
         "params_b": params_b, "arch": e.architecture, "task": task_label(e.pipeline_tag.as_deref(), e.multimodal),

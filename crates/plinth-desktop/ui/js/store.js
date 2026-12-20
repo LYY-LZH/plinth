@@ -127,7 +127,15 @@ export async function refresh(parts = ['instance', 'gateway', 'library', 'engine
     library: () => readLibrary(),
     engines: async () => { S.engines = await api.engines(); },
     engine_scan: async () => { S.engineScan = await api.engineScanList(); },
-    settings: async () => { S.settings = await api.settings(); S.current = S.settings.current_model ?? null; },
+    settings: async () => {
+        S.settings = await api.settings();
+        const saved = S.settings.current_model ?? null;
+        S.current = withPackEngine(saved);
+        if (saved && S.current !== saved) {
+          S.settings.current_model = S.current;
+          try { await api.setSettings({ current_model: S.current }); } catch { /* corrected in memory; next selection saves it */ }
+        }
+      },
     instances: () => loadInstances(),
     hw: async () => { S.hw = await api.hardware(); },
   };
@@ -227,10 +235,20 @@ export const fileOf = (c, name) => pickFile(c, name);
  *  plinth-hub's repo.rs), a single file is `….gguf`. A name that already has its extension is kept. */
 export function realFileName(card, f) {
   const name = f?.name || f?.variant_id || '';
-  if (!name || /\.(gguf|basalt|strata)$/i.test(name)) return name;
+  if (!name || /\.(gguf|basalt|strata|ninfer)$/i.test(name)) return name;
   const shard = (f.split || 1) > 1 ? `-00001-of-${String(f.split).padStart(5, '0')}` : '';
   return `${name}${shard}.gguf`;
 }
+
+/** A native pack names its own engine (`.ninfer`, `.basalt`, `.strata`). A selection remembered by an older build can
+ *  still say llama.cpp for one of them; correct it before the workspace draws or starts that model. */
+const NATIVE_PACK_ENGINE = { strata: 'strata', basalt: 'basalt', ninfer: 'ninfer' };
+export const packEngineOfFile = (file) => NATIVE_PACK_ENGINE[/\.(strata|basalt|ninfer)$/i.exec(String(file || ''))?.[1]?.toLowerCase()] || '';
+export const withPackEngine = (sel) => {
+  if (!sel || typeof sel !== 'object') return sel;
+  const pack = packEngineOfFile(sel.file);
+  return pack && sel.engine !== pack ? { ...sel, engine: pack } : sel;
+};
 
 /** The library row a selection names: only the row that holds the selection's own file id when the selection carries one
  *  (a file id names the folder too), otherwise the old repo/file/revision identity. A row that has gone since the
@@ -275,7 +293,7 @@ export function selectedCard(cur) {
   const matching = c?.files.find((f) => f.name === cur.file && f.revision === cur.revision);
   const row = librarySelection(cur);
   const verdict = { level: 'slow', level_label: 'unverified', engine: cur.engine };
-  const native = /\.(basalt|strata)$/i.test(cur.file);
+  const native = /\.(basalt|strata|ninfer)$/i.test(cur.file);
   const f = matching || { name: cur.file, quant: native ? cur.engine : undefined, size_gb: row?.size_gb, native_engine: native ? cur.engine : undefined, verdict };
   const card = matching && !native ? c : { engines: [cur.engine] };
   return { ...card, repo: cur.repo, name: c?.name || row?.name || cur.repo.split('/').pop(), files: [f], recommended: 0 };
@@ -330,6 +348,7 @@ export async function setCurrent(sel, { loadCard = true, report = true } = {}) {
     sel = { ...sel };
     delete sel.source;
   }
+  sel = withPackEngine(sel);
   const same = S.current && sel && S.current.repo === sel.repo && S.current.file === sel.file && S.current.engine === sel.engine && sameVersion(S.current, sel) && (S.current.library_id || null) === (sel.library_id || null) && (S.current.source || null) === (sel.source || null);
   if (!same) await abandonRun();
   const ticket = ++currentWrite;

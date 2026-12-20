@@ -61,6 +61,7 @@ impl SideInputs {
     pub fn for_engine(engine: EngineId) -> SideInputs {
         match engine {
             EngineId::LlamaCpp => SideInputs { projector: true, draft: true, ple: false },
+            EngineId::Ninfer => SideInputs::NONE,
             EngineId::Strata => SideInputs { projector: true, draft: false, ple: true },
             EngineId::Polystrata | EngineId::Basalt => SideInputs { projector: true, draft: false, ple: false },
         }

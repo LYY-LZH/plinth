@@ -18,6 +18,7 @@ use plinth_engines::{
     basalt::{self, BasaltAdapter},
     download::{Downloader, RuntimeDownloader},
     install,
+    ninfer::NinferAdapter,
     polystrata::PolyStrataAdapter,
     strata::StrataAdapter,
     EngineId, FoundBuild, HardwareFacts, InstalledBuild, LaunchOptions, Library as EngLibrary, ModelFiles, PrepPlan, RejectedBuild, SupportLevel,
@@ -32,10 +33,10 @@ use std::{
 };
 use tauri::AppHandle;
 
-pub const Q4: [EngineId; 3] = [EngineId::Strata, EngineId::Polystrata, EngineId::Basalt];
+pub const Q4: [EngineId; 4] = [EngineId::Strata, EngineId::Polystrata, EngineId::Basalt, EngineId::Ninfer];
 
 pub fn is_q4(engine: &str) -> bool {
-    matches!(engine, "strata" | "polystrata" | "basalt")
+    matches!(engine, "strata" | "polystrata" | "basalt" | "ninfer")
 }
 
 /// Whether a launch of `engine` on the file at `path` is the Strata native-pack route (the only route whose engine
@@ -55,6 +56,7 @@ pub fn label(id: EngineId) -> &'static str {
         EngineId::Strata => "Strata",
         EngineId::Polystrata => "PolyStrata",
         EngineId::Basalt => "Basalt",
+        EngineId::Ninfer => "NInfer",
     }
 }
 
@@ -109,6 +111,13 @@ pub(super) fn make_with_scan(app: &App, root: &Path, id: EngineId, include_saved
             }
             Arc::new(a)
         }
+        EngineId::Ninfer => {
+            let mut a = NinferAdapter::new(lib);
+            for s in scans {
+                a = a.with_scan_dir(s, origin);
+            }
+            Arc::new(a)
+        }
         EngineId::LlamaCpp => return Err(ui(Code::InternalError, &[("detail", json!("llama.cpp does not use this path"))], &[])),
     })
 }
@@ -137,7 +146,11 @@ pub fn info(app: &App, root: &Path, facts: &HardwareFacts, id: EngineId) -> Valu
     found.extend(rejected.into_iter().filter(|r| !r.root.starts_with(root) && !already_imported_from(&installed, r)).map(|r| super::engine::rejected_json(&r)));
     let lib = EngLibrary::new(root);
     // A shared control bundle alone is not a downloadable engine (#307).
-    let plan = a.recommend_build(facts).and_then(|_| install::plan_install_for(&lib, id, facts).ok());
+    let plan = if id == EngineId::Ninfer {
+        install_plan_for(&lib, id, facts).ok()
+    } else {
+        a.recommend_build(facts).and_then(|_| install::plan_install_for(&lib, id, facts).ok())
+    };
     let missing: u64 = plan.as_ref().map(|p| p.download_bytes()).unwrap_or(0);
     // PolyStrata's MTP draft vocabulary is the one in its installed control folder (`terminal/data/draft_vocab.bin`); the
     // Parameters screen shows the exact flag the start will pass, and nothing when the file is not there (issue #135).
@@ -148,6 +161,7 @@ pub fn info(app: &App, root: &Path, facts: &HardwareFacts, id: EngineId) -> Valu
     let note = match id {
         EngineId::Strata => m(Code::EngineNoteStrata),
         EngineId::Polystrata => m(Code::EngineNotePolystrata),
+        EngineId::Ninfer => m(Code::EngineNoteNinfer),
         _ => m(Code::EngineNoteBasalt),
     };
     json!({
@@ -500,6 +514,19 @@ pub fn ram_label(id: EngineId, free: Option<u64>) -> Option<Coded> {
     (free < need).then(|| Coded::new(Code::QengRamShortfall).with("engine", label(id)).with("needed", need).with("free", free))
 }
 
+/// Install plan for an engine. NInfer is never downloaded: its "plan" is empty and says it uses an
+/// existing NInfer build folder in place.
+fn install_plan_for(lib: &EngLibrary, id: EngineId, facts: &HardwareFacts) -> Result<plinth_engines::install::InstallPlan, plinth_engines::Error> {
+    if id == EngineId::Ninfer {
+        return Ok(plinth_engines::install::InstallPlan {
+            engine: id,
+            items: Vec::new(),
+            note: Some("NInfer is not downloaded by Plinth. Add a folder holding an existing NInfer build and import it in place.".into()),
+        });
+    }
+    install::plan_install_for(lib, id, facts)
+}
+
 pub struct QPlan {
     pub json: Value,
     pub big: Big,
@@ -576,10 +603,13 @@ pub fn plan_blocking_for_model(app: &App, root: &Path, id: EngineId, model_path:
         }
         (None, false) => Value::Null,
     };
-    let ip = install::plan_install_for(&lib, id, facts).map_err(|e| errors::from_engines(&e))?;
+    let ip = install_plan_for(&lib, id, facts).map_err(|e| errors::from_engines(&e))?;
     let installed = installed_for(a.as_ref(), facts);
     let found = if installed.is_empty() { existing_builds(a.as_ref(), root, facts) } else { vec![] };
     let linkable = !found.is_empty();
+    if id == EngineId::Ninfer && installed.is_empty() {
+        return Err(ui(Code::QengNinferMissing, &[("engine", json!(label(id)))], &[errors::GO_ENGINES]));
+    }
     let install_bytes = if installed.is_empty() && !linkable { ip.download_bytes() } else { 0 };
     let mut steps: Vec<Value> = vec![];
     #[allow(unused_assignments)]
@@ -707,6 +737,12 @@ fn ensure_installed(app: &Arc<App>, h: &AppHandle, root: &Path, id: EngineId, fa
     if let Some(b) = installed_for(a.as_ref(), facts).into_iter().next() {
         return Ok(b);
     }
+    if id == EngineId::Ninfer {
+        if let Some(f) = existing_builds(a.as_ref(), root, facts).into_iter().next() {
+            return a.import(&f, sink);
+        }
+        return Err(plinth_engines::Error::Unsupported("NInfer is not downloaded by Plinth. Add a folder holding an existing NInfer build on the Engines page.".into()));
+    }
     if let Some(f) = existing_builds(a.as_ref(), root, facts).into_iter().next() {
         app.log(h, "info", "engines", format!("Found {} {} on this PC ({}); linking it instead of downloading", label(id), f.version, f.root.display()));
         match a.import(&f, sink) {
@@ -716,7 +752,7 @@ fn ensure_installed(app: &Arc<App>, h: &AppHandle, root: &Path, id: EngineId, fa
             Err(e) => {
                 // The folder cannot be linked as it is (for example the engine part without its Python part). Fall back to the
                 // pinned download, but only when that is small enough not to need the user's confirmation.
-                let dl = install::plan_install_for(&EngLibrary::new(root), id, facts).map(|p| p.download_bytes()).unwrap_or(u64::MAX);
+                let dl = install_plan_for(&EngLibrary::new(root), id, facts).map(|p| p.download_bytes()).unwrap_or(u64::MAX);
                 if dl > guard::CONFIRM_DOWNLOAD_BYTES {
                     return Err(e);
                 }
@@ -725,7 +761,7 @@ fn ensure_installed(app: &Arc<App>, h: &AppHandle, root: &Path, id: EngineId, fa
         }
     }
     let build = install::download_build(a.as_ref(), facts)?;
-    let bytes = install::plan_install_for(&EngLibrary::new(root), id, facts)?.download_bytes();
+    let bytes = install_plan_for(&EngLibrary::new(root), id, facts)?.download_bytes();
     if bytes > approved_bytes.max(guard::CONFIRM_DOWNLOAD_BYTES) {
         return Err(plinth_engines::Error::Unsupported(format!("{} now needs a {} download ({bytes} bytes). Reopen the install plan and confirm the current package.", id.label(), build.backend.label())));
     }
@@ -1104,10 +1140,13 @@ fn engine_plan(app: &App, root: &Path, id: EngineId, facts: &HardwareFacts, free
     let installed = installed_for(a.as_ref(), facts);
     let found = if installed.is_empty() { existing_builds(a.as_ref(), root, facts) } else { vec![] };
     let needs_download = installed.is_empty() && found.is_empty();
+    if id == EngineId::Ninfer && standalone {
+        return Err(ui(Code::QengNinferMissing, &[("engine", json!(label(id)))], &[errors::GO_ENGINES]));
+    }
     if standalone && needs_download {
         install::download_build(a.as_ref(), facts).map_err(|e| errors::from_engines(&e))?;
     }
-    let ip = install::plan_install_for(&EngLibrary::new(root), id, facts).map_err(|e| errors::from_engines(&e))?;
+    let ip = install_plan_for(&EngLibrary::new(root), id, facts).map_err(|e| errors::from_engines(&e))?;
     let dl = if needs_download { ip.download_bytes() } else { 0 };
     let big = Big { download_bytes: dl, write_bytes: 0, target: root.to_path_buf(), ledger_root: root.to_path_buf(), free_bytes: free };
     Ok(json!({
@@ -1195,6 +1234,9 @@ pub fn ready_or_explain_for_model(app: &App, root: &Path, id: EngineId, model_pa
     let ple_opts = ple_options_for_profile_with_model(&EngLibrary::new(root), root, model_path, model_id, a.side_inputs(), profile)?;
     let model = model_files_for_launch(model_path, id, ple_opts.ple_gguf.as_deref())?;
     if a.installed().is_empty() {
+        if id == EngineId::Ninfer {
+            return Err(ui(Code::QengNinferMissing, &[("engine", json!(label(id)))], &[errors::GO_ENGINES]));
+        }
         return Err(ui(Code::QengNotInstalled, &[("engine", json!(label(id)))], &[errors::GO_PREPARE]));
     }
     super::launch_check::specialist(a.as_ref(), facts)?;

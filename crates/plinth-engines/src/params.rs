@@ -102,16 +102,16 @@ pub fn catalog_with(engine: EngineId, strata_native: bool, facts: &Facts) -> Vec
     let strata_formats = if strata_native { &["strata"][..] } else { &["gguf"][..] };
     let mut v = vec![
         // ---- basics: enough to start well, on every engine ----
-        spec("context", "number", "basics", "params.context", "params.context_why", "none", json!(null), true, &all, &["gguf", "strata", "basalt"], false),
+        spec("context", "number", "basics", "params.context", "params.context_why", "none", json!(null), true, &all, &["gguf", "strata", "basalt", "ninfer"], false),
         with_options(
-            spec("engine", "enum", "basics", "params.engine", "params.engine_why", "none", json!("llama_cpp"), true, &all, &["gguf", "strata", "basalt"], false),
-            &["llama_cpp", "strata", "polystrata", "basalt"],
+            spec("engine", "enum", "basics", "params.engine", "params.engine_why", "none", json!("llama_cpp"), true, &all, &["gguf", "strata", "basalt", "ninfer"], false),
+            &["llama_cpp", "ninfer", "strata", "polystrata", "basalt"],
         ),
         with_options(
-            spec("preset", "enum", "basics", "params.preset", "params.preset_why", "none", json!("balanced"), true, &all, &["gguf", "strata", "basalt"], false),
+            spec("preset", "enum", "basics", "params.preset", "params.preset_why", "none", json!("balanced"), true, &all, &["gguf", "strata", "basalt", "ninfer"], false),
             &["balanced", "long_context", "low_vram"],
         ),
-        with_options(spec("alias", "text", "basics", "params.alias", "params.alias_why", "none", json!(null), true, &all, &["gguf", "strata", "basalt"], true), &[]),
+        with_options(spec("alias", "text", "basics", "params.alias", "params.alias_why", "none", json!(null), true, &all, &["gguf", "strata", "basalt", "ninfer"], true), &[]),
         // ---- memory: what the launch keeps where ----
         spec("gpu_layers", "number", "memory", "params.gpu_layers", "params.gpu_layers_why", "layers", json!(null), true, llama, &["gguf", "strata", "basalt"], false),
         spec("n_cpu_moe", "number", "memory", "params.cpu_moe", "params.cpu_moe_why", "layers", json!(null), true, llama, &["gguf", "strata", "basalt"], false),
@@ -127,9 +127,9 @@ pub fn catalog_with(engine: EngineId, strata_native: bool, facts: &Facts) -> Vec
         spec("tuning.threads", "number", "speed", "params.threads", "params.threads_why", "threads", json!(null), true, &["llama_cpp", "strata", "polystrata"], &["gguf", "strata"], false),
         // The request-slot count of one instance: llama.cpp takes `-np`, Basalt takes `max-running` in its generated
         // config (issue #362). The other engines keep their own concurrency settings, so the value is not offered there.
-        spec("tuning.parallel", "number", "speed", "params.parallel", "params.parallel_why", "requests", json!(null), true, &["llama_cpp", "basalt"], &["gguf", "strata", "basalt"], true),
-        with_options(spec("tuning.drafting", "enum", "speed", "params.drafting", "params.drafting_why", "none", json!(null), true, &["llama_cpp", "polystrata"], &["gguf", "strata"], false), &["auto", "mtp", "off"]),
-        spec("tuning.devices", "cards", "speed", "params.devices", "params.devices_why", "none", json!(null), true, &all, &["gguf", "strata", "basalt"], false),
+        spec("tuning.parallel", "number", "speed", "params.parallel", "params.parallel_why", "requests", json!(null), true, &["llama_cpp", "basalt", "ninfer"], &["gguf", "strata", "basalt", "ninfer"], true),
+        with_options(spec("tuning.drafting", "enum", "speed", "params.drafting", "params.drafting_why", "none", json!(null), true, &["llama_cpp", "polystrata", "ninfer"], &["gguf", "strata", "ninfer"], false), &["auto", "mtp", "off"]),
+        spec("tuning.devices", "cards", "speed", "params.devices", "params.devices_why", "none", json!(null), true, &all, &["gguf", "strata", "basalt", "ninfer"], false),
         spec("tuning.projector_on_cpu", "bool", "advanced", "params.projector_on_cpu", "params.projector_on_cpu_why", "none", json!(null), true, llama, &["gguf", "strata", "basalt"], false),
         with_options(spec("tuning.conversation_cache_mib", "number", "advanced", "params.conversation_cache", "params.conversation_cache_why", "MiB", json!(null), true, &["strata", "polystrata"], &["gguf", "strata"], false), &["auto"]),
         // Issue #377: the Strata GGUF route's own two options. `--mmap-experts` has been passed on every start until now, so it
@@ -140,8 +140,8 @@ pub fn catalog_with(engine: EngineId, strata_native: bool, facts: &Facts) -> Vec
         spec("tuning.vision_gpu", "bool", "advanced", "params.vision_device", "params.vision_device_why", "none", json!(null), true, &["strata"], &["gguf"], false),
         spec("tuning.vision_max_tokens", "number", "advanced", "params.vision_tokens", "params.vision_tokens_why", "tokens", json!(null), true, &["strata"], &["gguf"], false),
         spec("tuning.pool_workers", "number", "advanced", "params.pool_workers", "params.pool_workers_why", "workers", json!(null), true, &["strata"], strata_formats, false),
-        spec("tuning.prefill", "number", "advanced", "params.prefill", "params.prefill_why", "tokens", json!(null), true, &["strata"], strata_formats, false),
-        with_options(spec("extra_args", "raw", "advanced", "params.extra_args", "params.extra_args_why", "none", json!([]), true, &all, &["gguf", "strata", "basalt"], false), &[]),
+        spec("tuning.prefill", "number", "advanced", "params.prefill", "params.prefill_why", "tokens", json!(null), true, &["strata", "ninfer"], &["gguf", "strata", "ninfer"], false),
+        with_options(spec("extra_args", "raw", "advanced", "params.extra_args", "params.extra_args_why", "none", json!([]), true, &all, &["gguf", "strata", "basalt", "ninfer"], false), &[]),
         // A review-only switch: embeddings are a launch mode, but the editor leaves it to the prepare flow.
         with_options(spec("embedding", "bool", "advanced", "params.embedding", "params.embedding_why", "none", json!(false), true, llama, &["gguf", "strata", "basalt"], false), &[]),
     ];
@@ -160,8 +160,144 @@ pub fn catalog_with(engine: EngineId, strata_native: bool, facts: &Facts) -> Vec
             p.description = "params.parallel_why_basalt";
         }
     }
+    if engine == EngineId::Ninfer {
+        if let Some(p) = v.iter_mut().find(|p| p.key == "tuning.parallel") {
+            p.description = "params.parallel_why_ninfer";
+        }
+        if let Some(p) = v.iter_mut().find(|p| p.key == "tuning.prefill") {
+            p.description = "params.prefill_why_ninfer";
+        }
+        if let Some(p) = v.iter_mut().find(|p| p.key == "tuning.drafting") {
+            p.description = "params.drafting_why_ninfer";
+        }
+        v.extend(ninfer_specs(facts));
+    }
     annotate(&mut v, engine, strata_native);
+    if engine == EngineId::Ninfer {
+        apply_ninfer_caps(&mut v, facts);
+    }
     v
+}
+
+fn ninfer_specs(facts: &Facts) -> Vec<ParamSpec> {
+    let nf = facts.ninfer.as_ref();
+    let ring_known = nf.is_some_and(|n| n.caps.kvmem_ring);
+    let mut v = vec![
+        with_options(spec("tuning.ninfer_vision", "bool", "basics", "params.ninfer_vision", "params.ninfer_vision_why", "none", json!(null), true, &["ninfer"], &["ninfer"], true), &[]),
+        with_options(spec("tuning.ninfer_kv_dtype", "enum", "memory", "params.ninfer_kv_dtype", "params.ninfer_kv_dtype_why", "none", json!("k8v4"), true, &["ninfer"], &["ninfer"], false), &["bf16", "int8", "fp8", "rk8v4", "rk4v4", "rk4v4-e8", "rk2v4-e8", "nvfp4", "k8v4"]),
+        spec("tuning.ninfer_kv_capacity", "number", "memory", "params.ninfer_kv_capacity", "params.ninfer_kv_capacity_why", "tokens", json!(null), true, &["ninfer"], &["ninfer"], false),
+        spec("tuning.ninfer_host_kv_mib", "number", "memory", "params.ninfer_host_kv_mib", "params.ninfer_host_kv_mib_why", "MiB", json!(null), true, &["ninfer"], &["ninfer"], false),
+        spec("tuning.ninfer_host_cache_mib", "number", "memory", "params.ninfer_host_cache_mib", "params.ninfer_host_cache_mib_why", "MiB", json!(null), true, &["ninfer"], &["ninfer"], true),
+        spec("tuning.ninfer_kv_headroom_mib", "number", "memory", "params.ninfer_kv_headroom_mib", "params.ninfer_kv_headroom_mib_why", "MiB", json!(null), true, &["ninfer"], &["ninfer"], true),
+        with_options(spec("tuning.ninfer_cuda_graphs", "bool", "speed", "params.ninfer_cuda_graphs", "params.ninfer_cuda_graphs_why", "none", json!(null), true, &["ninfer"], &["ninfer"], true), &[]),
+        spec("tuning.ninfer_cuda_graph_allowance_mib", "number", "speed", "params.ninfer_cuda_graph_allowance_mib", "params.ninfer_cuda_graph_allowance_mib_why", "MiB", json!(null), true, &["ninfer"], &["ninfer"], true),
+        spec("tuning.ninfer_disk_kv_path", "path", "memory", "params.ninfer_disk_kv_path", "params.ninfer_disk_kv_path_why", "none", json!(null), true, &["ninfer"], &["ninfer"], true),
+        spec("tuning.ninfer_disk_kv_gib", "number", "memory", "params.ninfer_disk_kv_gib", "params.ninfer_disk_kv_gib_why", "GiB", json!(null), true, &["ninfer"], &["ninfer"], true),
+        with_options(spec("tuning.ninfer_disk_kv_restore", "bool", "memory", "params.ninfer_disk_kv_restore", "params.ninfer_disk_kv_restore_why", "none", json!(false), true, &["ninfer"], &["ninfer"], true), &[]),
+    ];
+    if ring_known {
+        v.extend([
+            with_options(spec("tuning.ninfer_kv_ring", "bool", "memory", "params.ninfer_kv_ring", "params.ninfer_kv_ring_why", "none", json!(null), true, &["ninfer"], &["ninfer"], false), &[]),
+            spec("tuning.ninfer_kv_ring_window", "number", "memory", "params.ninfer_kv_ring_window", "params.ninfer_kv_ring_window_why", "tokens", json!(null), true, &["ninfer"], &["ninfer"], false),
+            spec("tuning.ninfer_kv_ring_retrieve", "number", "memory", "params.ninfer_kv_ring_retrieve", "params.ninfer_kv_ring_retrieve_why", "tokens", json!(null), true, &["ninfer"], &["ninfer"], false),
+        ]);
+    }
+    v.extend([
+        spec("tuning.ninfer_default_max_tokens", "number", "speed", "params.ninfer_default_max_tokens", "params.ninfer_default_max_tokens_why", "tokens", json!(null), true, &["ninfer"], &["ninfer"], false),
+        with_options(spec("tuning.ninfer_reasoning_effort", "enum", "speed", "params.ninfer_reasoning_effort", "params.ninfer_reasoning_effort_why", "none", json!("none"), true, &["ninfer"], &["ninfer"], false), &["none", "minimal", "low", "medium", "high", "xhigh", "max"]),
+        spec("tuning.ninfer_thinking_budget", "number", "advanced", "params.ninfer_thinking_budget", "params.ninfer_thinking_budget_why", "tokens", json!(null), true, &["ninfer"], &["ninfer"], true),
+        spec("tuning.ninfer_temperature", "number", "speed", "params.ninfer_temperature", "params.ninfer_temperature_why", "none", json!(null), true, &["ninfer"], &["ninfer"], true),
+        spec("tuning.ninfer_top_p", "number", "speed", "params.ninfer_top_p", "params.ninfer_top_p_why", "none", json!(null), true, &["ninfer"], &["ninfer"], true),
+        spec("tuning.ninfer_top_k", "number", "speed", "params.ninfer_top_k", "params.ninfer_top_k_why", "none", json!(null), true, &["ninfer"], &["ninfer"], true),
+        spec("tuning.ninfer_presence_penalty", "number", "advanced", "params.ninfer_presence_penalty", "params.ninfer_presence_penalty_why", "none", json!(null), true, &["ninfer"], &["ninfer"], true),
+        spec("tuning.ninfer_min_p", "number", "advanced", "params.ninfer_min_p", "params.ninfer_min_p_why", "none", json!(null), true, &["ninfer"], &["ninfer"], true),
+        with_options(spec("tuning.ninfer_greedy", "bool", "advanced", "params.ninfer_greedy", "params.ninfer_greedy_why", "none", json!(null), true, &["ninfer"], &["ninfer"], true), &[]),
+        with_options(spec("tuning.ninfer_structured_output", "bool", "advanced", "params.ninfer_structured_output", "params.ninfer_structured_output_why", "none", json!(null), true, &["ninfer"], &["ninfer"], true), &[]),
+        with_options(spec("tuning.ninfer_vision_residency", "enum", "advanced", "params.ninfer_vision_residency", "params.ninfer_vision_residency_why", "none", json!(null), true, &["ninfer"], &["ninfer"], true), &["resident", "overlay", "cpu"]),
+        spec("tuning.ninfer_vision_max_merged", "number", "advanced", "params.ninfer_vision_max_merged", "params.ninfer_vision_max_merged_why", "tokens", json!(null), true, &["ninfer"], &["ninfer"], true),
+        spec("tuning.ninfer_media_cache_mib", "number", "advanced", "params.ninfer_media_cache_mib", "params.ninfer_media_cache_mib_why", "MiB", json!(null), true, &["ninfer"], &["ninfer"], true),
+        with_options(spec("tuning.ninfer_context_cache_policy", "enum", "advanced", "params.ninfer_context_cache_policy", "params.ninfer_context_cache_policy_why", "none", json!("rolling"), true, &["ninfer"], &["ninfer"], true), &["default", "rolling"]),
+        spec("tuning.ninfer_max_shared_prefixes", "number", "advanced", "params.ninfer_max_shared_prefixes", "params.ninfer_max_shared_prefixes_why", "none", json!(null), true, &["ninfer"], &["ninfer"], true),
+        with_options(spec("tuning.ninfer_derive_session_keys", "bool", "advanced", "params.ninfer_derive_session_keys", "params.ninfer_derive_session_keys_why", "none", json!(null), true, &["ninfer"], &["ninfer"], true), &[]),
+        with_options(spec("tuning.ninfer_auto_long_anchors", "bool", "advanced", "params.ninfer_auto_long_anchors", "params.ninfer_auto_long_anchors_why", "none", json!(null), true, &["ninfer"], &["ninfer"], true), &[]),
+        spec("tuning.ninfer_long_anchor_spacing", "number", "advanced", "params.ninfer_long_anchor_spacing", "params.ninfer_long_anchor_spacing_why", "tokens", json!(null), true, &["ninfer"], &["ninfer"], true),
+        spec("tuning.ninfer_draft_tokens", "number", "advanced", "params.ninfer_draft_tokens", "params.ninfer_draft_tokens_why", "none", json!(null), true, &["ninfer"], &["ninfer"], true),
+        spec("tuning.ninfer_mtp_attention_window", "number", "advanced", "params.ninfer_mtp_attention_window", "params.ninfer_mtp_attention_window_why", "tokens", json!(null), true, &["ninfer"], &["ninfer"], true),
+    ]);
+    v
+}
+
+fn apply_ninfer_caps(v: &mut [ParamSpec], facts: &Facts) {
+    let Some(nf) = facts.ninfer.as_ref() else { return };
+    let caps = &nf.caps;
+    for p in v.iter_mut() {
+        if !p.supported {
+            continue;
+        }
+        let flag = match p.key {
+            "context" => Some("--max-context"),
+            "tuning.prefill" => Some("--prefill-chunk"),
+            "tuning.parallel" => Some("--max-concurrency"),
+            "tuning.drafting" => Some("--spec"),
+            "tuning.ninfer_kv_dtype" => Some("--kv-dtype"),
+            "tuning.ninfer_kv_capacity" => Some("--kv-capacity"),
+            "tuning.ninfer_host_kv_mib" => Some("--host-kv-mib"),
+            "tuning.ninfer_host_cache_mib" => Some("--host-cache-mib"),
+            "tuning.ninfer_kv_headroom_mib" => Some("--kv-headroom-mib"),
+            "tuning.ninfer_cuda_graphs" => Some("--no-cuda-graph"),
+            "tuning.ninfer_cuda_graph_allowance_mib" => Some("--cuda-graph-allowance-mib"),
+            "tuning.ninfer_disk_kv_path" => Some("--disk-kv-path"),
+            "tuning.ninfer_disk_kv_gib" => Some("--disk-kv-gib"),
+            "tuning.ninfer_disk_kv_restore" => Some("--disk-kv-restore"),
+            "tuning.ninfer_default_max_tokens" => Some("--default-max-tokens"),
+            "tuning.ninfer_reasoning_effort" => Some("--default-reasoning-effort"),
+            "tuning.ninfer_thinking_budget" => Some("--default-thinking-budget"),
+            "tuning.ninfer_temperature" => Some("--temperature"),
+            "tuning.ninfer_top_p" => Some("--top-p"),
+            "tuning.ninfer_top_k" => Some("--top-k"),
+            "tuning.ninfer_presence_penalty" => Some("--presence-penalty"),
+            "tuning.ninfer_min_p" => Some("--min-p"),
+            "tuning.ninfer_greedy" => Some("--greedy"),
+            "tuning.ninfer_structured_output" => Some("--structured-output"),
+            "tuning.ninfer_vision" => Some("--vision"),
+            "tuning.ninfer_vision_residency" => Some("--vision-residency"),
+            "tuning.ninfer_vision_max_merged" => Some("--vision-max-merged"),
+            "tuning.ninfer_media_cache_mib" => Some("--media-cache-mib"),
+            "tuning.ninfer_context_cache_policy" => Some("--context-cache-policy"),
+            "tuning.ninfer_max_shared_prefixes" => Some("--max-shared-prefixes"),
+            "tuning.ninfer_derive_session_keys" => Some("--derive-session-keys"),
+            "tuning.ninfer_auto_long_anchors" => Some("--auto-long-anchors"),
+            "tuning.ninfer_long_anchor_spacing" => Some("--long-anchor-spacing"),
+            "tuning.ninfer_draft_tokens" => Some("--draft-tokens"),
+            "tuning.ninfer_mtp_attention_window" => Some("--mtp-attention-window"),
+            _ => None,
+        };
+        if flag.is_some_and(|f| !caps.has(f)) {
+            p.supported = false;
+            p.why_not = "engine_has_no_option";
+            p.default = Value::Null;
+        }
+    }
+    if !caps.kv_dtypes.is_empty() {
+        if let Some(p) = v.iter_mut().find(|p| p.key == "tuning.ninfer_kv_dtype") {
+            p.options.retain(|o| caps.kv_dtypes.iter().any(|d| d == o));
+        }
+    }
+    if !caps.vision_residency.is_empty() {
+        if let Some(p) = v.iter_mut().find(|p| p.key == "tuning.ninfer_vision_residency") {
+            p.options.retain(|o| caps.vision_residency.iter().any(|d| d == o));
+        }
+    }
+    if !caps.reasoning_efforts.is_empty() {
+        if let Some(p) = v.iter_mut().find(|p| p.key == "tuning.ninfer_reasoning_effort") {
+            p.options.retain(|o| caps.reasoning_efforts.iter().any(|d| d == o));
+        }
+    }
+    if !caps.context_cache_policies.is_empty() {
+        if let Some(p) = v.iter_mut().find(|p| p.key == "tuning.ninfer_context_cache_policy") {
+            p.options.retain(|o| caps.context_cache_policies.iter().any(|d| d == o));
+        }
+    }
 }
 
 fn annotate(v: &mut [ParamSpec], engine: EngineId, strata_native: bool) {
@@ -178,6 +314,8 @@ fn annotate(v: &mut [ParamSpec], engine: EngineId, strata_native: bool) {
             EngineId::Basalt => p.formats.contains(&"basalt"),
             // `.gguf` is what llama.cpp and PolyStrata launch
             EngineId::LlamaCpp | EngineId::Polystrata => p.formats.contains(&"gguf"),
+            // NInfer launches native `.ninfer` packs; its catalog and presets live below.
+            EngineId::Ninfer => p.formats.contains(&"ninfer"),
         };
         p.supported = engine_ok && format_ok;
         p.why_not = if !engine_ok {
@@ -201,11 +339,21 @@ pub fn supported_fields(engine: EngineId, strata_native: bool) -> Vec<String> {
 }
 
 /// What the catalog can say about `engine` for `model`: the facts the shared judge reads (the build that would start it
-/// and the model's own metadata). No program of the engine is run and no card is touched. A model that cannot be read,
-/// or an engine with nothing to read, gets the empty facts — which is "unknown", never a refusal.
+/// and the model's own metadata). For NInfer, the installed executable's `--help` is probed (cached per build) to learn
+/// which optional flags it carries; no card is touched. A model that cannot be read, or an engine with nothing to read,
+/// gets the empty facts — which is "unknown", never a refusal.
 pub fn facts_for(engine: EngineId, lib: &crate::library::Library, model: Option<&crate::types::ModelFiles>) -> Facts {
     match (engine, model) {
         (EngineId::Basalt, Some(m)) => crate::basalt::kv_facts_of(lib, m),
+        (EngineId::Ninfer, m) => {
+            let caps = crate::engine_build::installed_builds(lib, EngineId::Ninfer)
+                .into_iter()
+                .next()
+                .map(|b| crate::ninfer::discover_for_build(&b, true))
+                .unwrap_or_default();
+            let (has_vision, has_mtp) = m.map(crate::ninfer::model_components).unwrap_or((false, false));
+            Facts { ninfer: Some(kvsupport::NinferFacts { caps, has_vision, has_mtp }), ..Default::default() }
+        }
         _ => Facts::default(),
     }
 }
@@ -260,6 +408,7 @@ mod tests {
             mmap_experts: Some(false),
             vision_gpu: Some(true),
             vision_max_tokens: Some(512),
+            ..Default::default()
         };
         f.extra_args = vec!["--temp".into()];
         let json = serde_json::to_value(&f).unwrap();
@@ -395,5 +544,57 @@ mod tests {
         );
         assert_eq!(supported_fields(EngineId::Strata, true), ["tuning.cache_type", "tuning.vram_reserve_mib", "tuning.devices"]);
         assert_eq!(supported_fields(EngineId::Polystrata, false), ["tuning.cache_type", "tuning.threads", "tuning.vram_reserve_mib", "tuning.conversation_cache_mib", "tuning.drafting", "tuning.devices"]);
+    }
+
+    #[test]
+    fn ninfer_catalog_exposes_core_and_discovered_options() {
+        let base = catalog(EngineId::Ninfer, false);
+        assert!(of(&base, "context").supported);
+        assert!(of(&base, "engine").supported);
+        assert!(of(&base, "alias").supported);
+        assert!(of(&base, "extra_args").supported);
+        assert!(of(&base, "tuning.parallel").supported);
+        assert!(of(&base, "tuning.prefill").supported);
+        assert!(of(&base, "tuning.drafting").supported);
+        assert!(of(&base, "tuning.devices").supported);
+        assert_eq!(of(&base, "tuning.parallel").description, "params.parallel_why_ninfer");
+        assert!(of(&base, "tuning.ninfer_kv_dtype").supported);
+        assert_eq!(of(&base, "tuning.ninfer_vision").group, "basics", "the vision switch stays next to context and preset, not in the folded advanced group");
+        assert!(!base.iter().any(|p| p.key == "tuning.ninfer_kv_ring"), "the optional KV ring is shown only after discovery");
+
+        let mut flags = std::collections::BTreeSet::new();
+        for f in ["--host", "--port", "--model-id", "--max-context", "--kv-capacity", "--kv-dtype", "--host-kv-mib"] {
+            flags.insert(f.to_string());
+        }
+        let caps = crate::ninfer::Capabilities { probed: true, flags, ..Default::default() };
+        let facts = Facts {
+            ninfer: Some(crate::kvsupport::NinferFacts { caps, has_vision: true, has_mtp: true }),
+            ..Default::default()
+        };
+        let found = catalog_with(EngineId::Ninfer, false, &facts);
+        assert!(of(&found, "tuning.ninfer_kv_dtype").supported);
+        assert!(!of(&found, "tuning.ninfer_disk_kv_path").supported);
+        assert!(!found.iter().any(|p| p.key == "tuning.ninfer_kv_ring"));
+
+        let mut flags = std::collections::BTreeSet::new();
+        for f in [
+            "--host", "--port", "--model-id", "--max-context", "--kv-capacity", "--kv-dtype", "--host-kv-mib",
+            "--disk-kv-path", "--disk-kv-gib", "--disk-kv-restore", "--vision", "--vision-residency", "--vision-max-merged",
+            "--min-p", "--greedy", "--structured-output", "--host-cache-mib", "--kv-headroom-mib",
+        ] {
+            flags.insert(f.to_string());
+        }
+        let caps = crate::ninfer::Capabilities { probed: true, flags, kvmem_ring: true, ..Default::default() };
+        let facts = Facts {
+            ninfer: Some(crate::kvsupport::NinferFacts { caps, has_vision: true, has_mtp: true }),
+            ..Default::default()
+        };
+        let found = catalog_with(EngineId::Ninfer, false, &facts);
+        assert!(of(&found, "tuning.ninfer_disk_kv_path").supported);
+        assert!(of(&found, "tuning.ninfer_kv_ring").supported);
+        assert!(of(&found, "tuning.ninfer_kv_ring_window").supported);
+        assert!(of(&found, "tuning.ninfer_vision").supported);
+        assert_eq!(of(&found, "tuning.ninfer_vision").group, "basics");
+        assert!(of(&found, "tuning.ninfer_vision_residency").supported);
     }
 }

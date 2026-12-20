@@ -504,7 +504,7 @@ pub(crate) fn import_build_in_locked_destination(lib: &Library, meta: &BuildMeta
 /// The record of a build used where it is: the executable, its folder and every linked part are absolute paths into the
 /// folder the person keeps, so nothing is copied and nothing in that folder changes. The library folder holds the record
 /// (and, for a shared component, a link Plinth made itself).
-fn write_referenced(dest: &Path, meta: &BuildMeta, items: &[LinkItem]) -> Result<InstalledBuild> {
+pub(crate) fn write_referenced(dest: &Path, meta: &BuildMeta, items: &[LinkItem]) -> Result<InstalledBuild> {
     let source_path = |rel: &Path| items.iter().find_map(|it| {
         if it.to == Path::new(".") {
             Some(it.from.join(rel))

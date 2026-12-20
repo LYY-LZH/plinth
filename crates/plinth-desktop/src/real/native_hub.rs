@@ -59,6 +59,9 @@ pub(super) async fn inspect_strata(app: &App, repo: &str, revision: &str, file: 
 pub(super) fn candidate<'a>(report: &'a ProbeReport, file: &'a RepoFile) -> Result<Pack<'a>, Coded> {
     let id = engine(&file.path).ok_or_else(|| not_a_pack(&file.path))?;
     let refuse = |detail: String| blocked(&file.path, id, detail);
+    if id == EngineId::Ninfer {
+        return Err(refuse("NInfer packs are used in place from your own files; the model hub does not download them.".into()));
+    }
     if !is_commit(&report.revision) {
         return Err(refuse("Hugging Face did not resolve this revision to a commit.".into()));
     }

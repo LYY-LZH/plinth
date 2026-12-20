@@ -15,6 +15,7 @@ const el = () => $('[data-view=engines]');
 /** The one-line summary under an engine's name; a note without one of these codes still reads, by its full note. */
 const ENGINE_SUMMARY = {
   engine_note_llama: 'studio.engine_summary_llama',
+  engine_note_ninfer: 'studio.engine_summary_ninfer',
   engine_note_strata: 'studio.engine_summary_strata',
   engine_note_polystrata: 'studio.engine_summary_polystrata',
   engine_note_basalt: 'studio.engine_summary_basalt',
@@ -81,7 +82,7 @@ function engineRows() {
     const compat = gguf ? msgText({ code: 'basalt_gguf_compat' }) : '';
     const native = gguf ? msgText(nativePackMessage(e.native_pack)) : '';
     const busy = S.engineTask?.engine === id && installing;
-    const canInstall = !e.installed && id !== 'llama_cpp';
+    const canInstall = !e.installed && id !== 'llama_cpp' && id !== 'ninfer';
     const plan = installPlanLine(e);
     const detail = [
       e.note ? `<p class="t-meta">${esc(msgText(e.note))}</p>` : '',
