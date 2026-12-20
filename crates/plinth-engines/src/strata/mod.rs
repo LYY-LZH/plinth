@@ -15,6 +15,7 @@ use plinth_core::fingerprint::{Inputs, SourceInput, Status};
 use plinth_core::hash::sha256_file;
 use serde_json::Value;
 
+pub mod bridge;
 pub mod caps_shim;
 pub mod components;
 
@@ -86,6 +87,8 @@ pub enum Route {
 
 pub struct StrataAdapter {
     library: Library,
+    /// Only a managed instance sets this after resolving the full installed row.
+    exact_build_dir: Option<PathBuf>,
     scan_dirs: Vec<(PathBuf, String)>,
     python: Option<PathBuf>,
     control: Option<PathBuf>,
@@ -96,7 +99,7 @@ pub struct StrataAdapter {
 
 impl StrataAdapter {
     pub fn new(library: Library) -> Self {
-        Self { library, scan_dirs: vec![], python: None, control: None, downloader: None, mirrors: crate::mirrors::EngineMirrors::defaults() }
+        Self { library, exact_build_dir: None, scan_dirs: vec![], python: None, control: None, downloader: None, mirrors: crate::mirrors::EngineMirrors::defaults() }
     }
 
     /// Downloader used by [`install`](EngineAdapter::install); default is the `plinth-runtime` one.
@@ -137,7 +140,9 @@ impl StrataAdapter {
     fn pick_build(&self, opts: &LaunchOptions) -> Result<InstalledBuild> {
         let installed = self.installed_for_launch(opts.build.as_ref())?;
         match &opts.build {
-            Some(want) => installed.into_iter().find(|b| &b.build == want),
+            Some(want) => installed.into_iter().find(|b| {
+                &b.build == want && self.exact_build_dir.as_ref().is_none_or(|dir| &b.root == dir)
+            }),
             None => installed.into_iter().next(),
         }
         .ok_or_else(|| Error::NoBuild { engine: "Strata".into() })
