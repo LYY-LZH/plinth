@@ -479,7 +479,7 @@ impl Restart {
                 if changed_selection() {
                     return Err(changed("the active Basalt selection changed before restart"));
                 }
-                basalt_approved::resume(req, host, &layer, build, &self.inputs, &self.identity,
+                basalt_approved::resume(req, host, &layer, build, &self.inputs, &self.identity, expected,
                     || self.stopped_by_user(app) || changed_selection()).await
             }
         };

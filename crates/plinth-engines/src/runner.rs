@@ -433,6 +433,7 @@ impl<'a> LaunchRequest<'a> {
 /// anywhere in this module: two runners constructed for two aliases of the same model are fully
 /// independent (own port reservation, own job, own stdin pipe, own logs, own operation lock).
 pub struct InstanceRunner {
+    pub(crate) basalt_update: Option<crate::active::BasaltPublication>,
     /// Unique identity of this runner value (see [`RunnerToken`]).
     id: u64,
     alias: String,
@@ -507,6 +508,7 @@ struct Shared {
 /// relaunch runs exactly the same health → ownership → warmup gate as the first launch.
 #[derive(Clone)]
 struct GateParts {
+    basalt_update: Option<crate::active::BasaltPublication>,
     inner: Arc<StdMutex<Shared>>,
     alias: String,
     http: reqwest::Client,
@@ -641,6 +643,12 @@ impl GateParts {
                         }
                     }
                     {
+                        // A route becomes visible here, before the desktop adopts it.
+                        // Serialize the full selection check and this transition with writers.
+                        let _selection = match self.basalt_update.as_ref().map(crate::active::BasaltPublication::lock).transpose() {
+                            Ok(lock) => lock,
+                            Err(e) => return GateOutcome::Failed(RunnerFailure::Refused { detail: e.to_string() }),
+                        };
                         let mut s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
                         if s.generation == spawned.generation && s.state == RunnerState::Starting {
                             s.state = RunnerState::Running;
@@ -814,6 +822,7 @@ impl InstanceRunner {
             .expect("reqwest client");
         let (events, _) = broadcast::channel(64);
         Ok(Self {
+            basalt_update: None,
             id: NEXT_RUNNER_ID.fetch_add(1, Ordering::Relaxed),
             alias,
             library,
@@ -865,6 +874,7 @@ impl InstanceRunner {
 
     fn gate_parts(&self) -> GateParts {
         GateParts {
+            basalt_update: self.basalt_update.clone(),
             inner: self.inner.clone(),
             alias: self.alias.clone(),
             http: self.http.clone(),

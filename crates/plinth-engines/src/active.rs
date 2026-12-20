@@ -72,6 +72,24 @@ fn read_basalt(lib: &Library) -> Result<Option<ActivePointer>> {
     serde_json::from_slice(&bytes).map(Some).map_err(|source| Error::Json { path: file, source })
 }
 
+/// Only temporary Basalt update runners carry this fence. Acquire it after
+/// warmup and again at host adoption, never across an await or process cleanup.
+#[derive(Clone)]
+pub(crate) struct BasaltPublication {
+    pub library: Library,
+    pub expected: ActivePointer,
+}
+
+impl BasaltPublication {
+    pub fn lock(&self) -> Result<crate::engine_build::DestinationLock> {
+        let lock = crate::engine_build::lock_destination(&self.library, EngineId::Basalt, "\0active.json")?;
+        if read_basalt(&self.library)?.as_ref() != Some(&self.expected) {
+            return Err(Error::Unsupported("the active Basalt selection changed before publication".into()));
+        }
+        Ok(lock)
+    }
+}
+
 /// In-memory evidence for one update, even when callers share an Updater.
 #[derive(Debug, Clone)]
 pub struct BasaltSwitch {

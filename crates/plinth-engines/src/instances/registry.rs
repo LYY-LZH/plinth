@@ -1063,6 +1063,14 @@ impl InstanceRegistry {
     pub async fn register_approved_session(
         &self, def: Instance, host: &crate::host::EngineHost,
     ) -> Result<RunnerToken, ManageError> {
+        self.register_approved_session_checked(def, host, None).await
+    }
+
+    /// A restart must still own its exact active selection at both publication points.
+    pub async fn register_approved_session_checked(
+        &self, def: Instance, host: &crate::host::EngineHost,
+        selection: Option<&crate::active::ActivePointer>,
+    ) -> Result<RunnerToken, ManageError> {
         let session = host.approved_session(self)
             .ok_or_else(|| mem_err(409, Code::InstanceInvalid, "approved launch host detached"))?;
         def.validate().map_err(|s| mem_err(400, Code::InstanceInvalid, s))?;
@@ -1084,6 +1092,14 @@ impl InstanceRegistry {
             return Err(conflict());
         }
         let mut entry = Entry::new(def, self.inner.library.clone(), self.inner.ports.clone())?;
+        if let Some(expected) = selection {
+            // The entry is still private. Never change a live runner's selection.
+            Arc::get_mut(&mut entry.runner).ok_or_else(conflict)?.basalt_update =
+                Some(crate::active::BasaltPublication {
+                    library: self.inner.library.clone(),
+                    expected: expected.clone(),
+                });
+        }
         if let Some(old) = entries.get(&key) {
             // The map lock prevents replacement. Only this attachment can reclaim
             // its exact launch after process cleanup, never a live or stuck runner.

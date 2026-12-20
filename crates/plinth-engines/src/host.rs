@@ -936,6 +936,9 @@ impl EngineHost {
         if let Some(ad) = self.adopted_run().filter(|ad| ad.runner_token() == token && ad.alias == info.alias) {
             return Some(ad.generation);
         }
+        // The route gate preceded receipt verification. A writer may have won
+        // since then. Fence only this new adoption, not an idempotent lookup.
+        let _selection = runner.basalt_update.as_ref().map(crate::active::BasaltPublication::lock).transpose().ok()?;
         let events = runner.subscribe();
         let generation = self.publish_adopted_locked(info, token.generation, token.runner_id, Some(pid));
         self.watch_adopted(token.generation, generation, runner, events);

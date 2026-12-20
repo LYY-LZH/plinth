@@ -80,15 +80,17 @@ pub(super) fn preflight(req: &RestartRequest, approved: &InputIdentity, expected
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn resume(
     req: &RestartRequest, host: &Arc<EngineHost>, layer: &Arc<Instances>, build: Option<BuildRef>,
-    approved: &InputIdentity, prior: &LaunchIdentity, cancelled: impl Fn() -> bool + Sync,
+    approved: &InputIdentity, prior: &LaunchIdentity,
+    expected: &plinth_engines::active::ActivePointer, cancelled: impl Fn() -> bool + Sync,
 ) -> Result<Option<workbench::Outcome>, UiErr> {
     let mut opts = req.opts.clone();
     opts.build = Some(match build { Some(old) => old, None => active_build(req)? });
     let hw = host.hardware_after_stop(&req.hw);
     let result = start(host, layer, req.route.clone(), &req.model, &opts, req.preset,
-        req.profile.clone(), &hw, req.library.root(), &req.id, approved, Some(prior), &cancelled).await?;
+        req.profile.clone(), &hw, req.library.root(), &req.id, approved, Some((prior, expected)), &cancelled).await?;
     Ok(result.map(|(report, watch, restart)| workbench::Outcome::Started(report, watch, restart)))
 }
 
@@ -110,10 +112,11 @@ pub(super) async fn start(
     root: &Path,
     model_id: &str,
     approved: &InputIdentity,
-    prior: Option<&LaunchIdentity>,
+    restart: Option<(&LaunchIdentity, &plinth_engines::active::ActivePointer)>,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<(RunReport, AdoptionWatch, workbench::Restart)>, UiErr> {
     let lib = layer.library.clone();
+    let (prior, selection) = restart.unzip();
     let expected_host = host.running().map(|r| r.generation);
     let resident = host.adopted_run();
     if prior.is_some() && (expected_host.is_some() || resident.is_some() || host.supervisor.status().await.is_some()) {
@@ -279,7 +282,7 @@ pub(super) async fn start(
     if cancelled() {
         return Ok(None);
     }
-    let token = registry.register_approved_session(definition.clone(), host)
+    let token = registry.register_approved_session_checked(definition.clone(), host, selection)
         .await.map_err(|e| UiErr::of(e.coded()))?;
     let reserved = async {
         let watch = instances::subscribe_adoption(layer, &alias)

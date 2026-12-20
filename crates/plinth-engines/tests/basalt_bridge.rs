@@ -647,6 +647,65 @@ async fn approved_plan_starts_warms_up_saves_and_stops() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn basalt_update_fences_route_and_adoption_on_same_build_reselection() {
+    use plinth_engines::gateway::{Gateway, GatewayConfig};
+    use plinth_engines::host::EngineHost;
+
+    let mut fx = Fixture::new();
+    let alias = "basalt-approved-test";
+    fx.instance.alias = alias.into();
+    fx.plan.options.alias = Some(alias.into());
+    fx.adapter.prepared.options.alias = Some(alias.into());
+    let registry = InstanceRegistry::new(InstanceStore::new(&fx.lib), Arc::new(PortRegistry::new()));
+    let gw = Gateway::start(GatewayConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        ..Default::default()
+    }).await.unwrap();
+    let host = Arc::new(EngineHost::new(fx.lib.clone(), gw));
+    host.set_adopted_registry(Some(registry.clone()));
+    let locks = || plinth_engines::mtp::lock_paths(std::slice::from_ref(&fx.model_path)).unwrap();
+    let plan = fx.prepare_with(&|_| Ok(Some(fx.python_path.clone()))).unwrap();
+    let launch = |locks| InstanceLaunch {
+        engine: Arc::new(HelperBasalt(fx.engine())),
+        prepared: plan.prepared.clone(),
+        preset: fx.preset(),
+        hw: fx.hardware(),
+        locks,
+        content: Some(plan.content.clone()),
+        ready_timeout: Some(Duration::from_secs(15)),
+        poll_interval: Some(Duration::from_millis(25)),
+    };
+    let select = || plinth_engines::active::write(
+        &fx.lib, EngineId::Basalt, "v0.8.0-cuda13", None, "same build",
+    ).unwrap();
+    let selected = select();
+    let register = |pointer| registry.register_approved_session_checked(
+        fx.instance.clone(), &host, Some(pointer),
+    );
+    let start = |token| store::PublishedLaunch::start_approved_session(
+        &registry, token, &fx.instance, launch(locks()), plan.identity().clone(), &fx.approved, &fx.approved,
+    );
+
+    let token = register(&selected).await.unwrap();
+    let next = select();
+    assert_ne!(selected, next);
+    assert!(start(token).await.is_err());
+    assert!(registry.get(alias).await.is_none());
+
+    let token = register(&next).await.unwrap();
+    let receipt = start(token).await.unwrap();
+    let live = receipt.token().unwrap();
+    receipt.save(plan.identity(), &fx.approved).unwrap();
+    let latest = select();
+    assert!(store::PublishedLaunch::adopt_live(
+        &registry, live, &host, None, alias, &launch(locks()), plan.identity(), &fx.approved, &fx.approved,
+    ).is_none());
+    assert!(host.running().is_none());
+    registry.stop_generation(alias, live).await.unwrap();
+    assert_eq!(plinth_engines::active::read(&fx.lib, EngineId::Basalt), Some(latest));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn approved_session_binds_library_generation_and_live_owner() {
     use plinth_engines::gateway::{Gateway, GatewayConfig};
     use plinth_engines::host::EngineHost;
