@@ -462,6 +462,9 @@ pub enum IfRunning {
 /// The result of EngineHost::update_engine.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct UpdateAndRestart {
+    /// Private to the running update. Never persist authority to undo a selection.
+    #[serde(skip)]
+    pub basalt_switch: Option<crate::active::BasaltSwitch>,
     pub update: Option<crate::update::UpdateReport>,
     /// The update itself could not start or was cancelled (plain words).
     pub update_error: Option<String>,
@@ -1843,7 +1846,7 @@ impl EngineHost {
     /// Same as [`update_engine`], but keeps an adopted registry runner alive while `preflight` examines the
     /// updated build. It runs under the host operation lock after the update selected a new active build and
     /// before the adopted runner is stopped. A refusal leaves the running publication untouched and tries
-    /// to restore the previous pointer without overwriting a newer PolyStrata selection.
+    /// to restore the previous pointer without overwriting a newer PolyStrata or Basalt selection.
     #[doc(hidden)]
     pub async fn update_engine_with_preflight<F>(
         &self, updater: &crate::update::Updater, engine: EngineId, opts: &crate::update::UpdateOptions,
@@ -1929,7 +1932,11 @@ impl EngineHost {
         };
         let (mut restarted, mut restart_error) = (None, None);
         let (mut rolled_back, mut rollback_error, mut old_build_restarted, mut old_build_restart_error) = (None, None, None, None);
-        let update = blocking(|| updater.update(engine, &opts, sink));
+        let mut basalt_switch = None;
+        let update = blocking(|| updater.update_with_switch(engine, &opts, sink, &mut basalt_switch));
+        // The selection can change while installation runs. Only the snapshot
+        // taken by the writer belongs to this switch.
+        let old_pointer = basalt_switch.as_ref().map(|s| s.before.clone()).or(old_pointer);
         let (update, update_error) = match update {
             Ok(r) => (Some(r), None),
             Err(e) => (None, Some(e.to_string())),
@@ -1943,14 +1950,24 @@ impl EngineHost {
                     // preflight or stop. Compare this job's full pointer under the writer lock.
                     let restore = |note: &str| {
                         let pointer = old_pointer.as_ref().ok_or_else(|| crate::error::Error::Unsupported("there was no active build to put back".into()))?;
-                        if engine == EngineId::Polystrata {
+                        if engine == EngineId::Basalt {
+                            crate::active::BasaltSwitch::required(basalt_switch.as_ref())?.restore(note).map(|_| ())
+                        } else if engine == EngineId::Polystrata {
                             updater.restore_polystrata_switch(pointer, note).map(|_| ())
                         } else {
                             crate::active::restore(&self.library, engine, pointer, note)
                         }
                     };
                     let check = preflight.take().expect("deferred adopted update needs its preflight");
-                    match check(report) {
+                    // A slow preflight must not stop a runner for another job's selection.
+                    let ready = check(report).and_then(|()| {
+                        if engine == EngineId::Basalt {
+                            crate::active::BasaltSwitch::required(basalt_switch.as_ref())
+                                .and_then(|s| s.check()).map_err(|e| e.to_string())?;
+                        }
+                        Ok(())
+                    });
+                    match ready {
                         Ok(()) => {
                             if let Err(e) = self.stop_adopted_for_switch(ad).await {
                                 if let Err(err) = restore("restored after the adopted runner could not be stopped for the deferred update") {
@@ -1972,6 +1989,9 @@ impl EngineHost {
                                         report.engine.label(), report.to.clone().unwrap_or_default(), why,
                                         report.from.clone().unwrap_or_default(), report.to.clone().unwrap_or_default()
                                     );
+                                    if engine == EngineId::Basalt {
+                                        report.message = format!("The updated Basalt build was not ready ({why}). The previous selection was restored and the running model was left unchanged.");
+                                    }
                                     rolled_back = Some(true);
                                 }
                                 Err(e) => {
@@ -1992,6 +2012,9 @@ impl EngineHost {
             }
         }
         if let Some(r) = restart {
+            if let Some(selection) = &basalt_switch {
+                selection.check()?;
+            }
             let launch = restart_options(&r.opts, update.as_ref());
             let start = StartOptions { ready_timeout: r.ready_timeout, ..StartOptions::default() };
             match self.switch_locked(r.adapter.clone(), &r.model, &launch, r.preset, &r.hw, &start, sink, r.origin, Conversions::SmallRebuildOnly, None, None, None).await {
@@ -2005,7 +2028,15 @@ impl EngineHost {
                     if let Some(rep) = update.as_mut().filter(|u| matches!(u.outcome, crate::update::UpdateOutcome::Updated | crate::update::UpdateOutcome::SwitchedToExisting)) {
                         let to = rep.to.clone().unwrap_or_default();
                         let note = format!("restored after the model did not start on {to}");
-                        match old_pointer.as_ref().ok_or_else(|| crate::error::Error::Unsupported("there was no active build to put back".into())).and_then(|p| crate::active::restore(&self.library, engine, p, &note)) {
+                        let mut restored_selection = None;
+                        let restored = if engine == EngineId::Basalt {
+                            crate::active::BasaltSwitch::required(basalt_switch.as_ref())
+                                .and_then(|s| s.restore(&note)).map(|p| restored_selection = Some(p))
+                        } else {
+                            old_pointer.as_ref().ok_or_else(|| crate::error::Error::Unsupported("there was no active build to put back".into()))
+                                .and_then(|p| crate::active::restore(&self.library, engine, p, &note))
+                        };
+                        match restored {
                             Ok(()) => {
                                 let in_place_repair = rep.outcome == crate::update::UpdateOutcome::Updated && rep.from.is_some() && rep.from == rep.to;
                                 let restore_error = if in_place_repair {
@@ -2038,7 +2069,17 @@ impl EngineHost {
                                     rolled_back = Some(true);
                                     mark_update_undone(rep, old_pointer.as_ref(), &e.to_string(), true);
                                 }
-                                match self.switch_locked(r.adapter.clone(), &r.model, &r.opts, r.preset, &r.hw, &start, sink, r.origin, Conversions::SmallRebuildOnly, None, None, None).await {
+                                let recovery = if restored_selection.is_some() && crate::active::read(&self.library, engine) != restored_selection {
+                                    rolled_back = Some(false);
+                                    rollback_error = Some("the active selection changed before recovery".into());
+                                    rep.previous_build = None;
+                                    rep.active_version = None;
+                                    rep.message = format!("The Basalt restart failed ({e}). A later selection was left untouched.");
+                                    Err(crate::error::Error::Unsupported(rep.message.clone()))
+                                } else {
+                                    self.switch_locked(r.adapter.clone(), &r.model, &r.opts, r.preset, &r.hw, &start, sink, r.origin, Conversions::SmallRebuildOnly, None, None, None).await
+                                };
+                                match recovery {
                                     Ok(_) => {
                                         old_build_restarted = Some(true);
                                     }
@@ -2055,6 +2096,13 @@ impl EngineHost {
                                 rolled_back = Some(false);
                                 rollback_error = Some(e2.to_string());
                                 mark_update_undone(rep, old_pointer.as_ref(), &e.to_string(), false);
+                                if engine == EngineId::Basalt {
+                                    rep.outcome = crate::update::UpdateOutcome::Failed;
+                                    rep.active_version = None;
+                                    rep.previous_build = None;
+                                    rep.message = format!("The Basalt restart failed ({e}). The previous selection could not be restored: {e2}");
+                                    rep.result = plinth_core::msg::Coded::new(Code::UpdateSwitchFailed).with("detail", rep.message.clone());
+                                }
                             }
                         }
                     }
@@ -2076,7 +2124,7 @@ impl EngineHost {
             }
         }
         let kept_running = deferred_adopted.as_ref().is_some_and(|ad| self.adopted_run().as_ref() == Some(ad));
-        Ok(UpdateAndRestart { update, update_error, kept_running, restarted, restart_error, rolled_back, rollback_error, old_build_restarted, old_build_restart_error })
+        Ok(UpdateAndRestart { basalt_switch, update, update_error, kept_running, restarted, restart_error, rolled_back, rollback_error, old_build_restarted, old_build_restart_error })
     }
 
     /// Points `engine` back at its previous build. The engine must not run from the build that is left: a running model is

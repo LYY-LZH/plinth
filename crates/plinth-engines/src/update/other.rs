@@ -1051,7 +1051,7 @@ impl Updater {
 
     // ---- the update --------------------------------------------------------------------------
 
-    pub(crate) fn update_other(&self, engine: EngineId, opts: &UpdateOptions, sink: &dyn Progress) -> Result<UpdateReport> {
+    pub(crate) fn update_other(&self, engine: EngineId, opts: &UpdateOptions, sink: &dyn Progress, switch: &mut Option<active::BasaltSwitch>) -> Result<UpdateReport> {
         let t0 = Instant::now();
         let installed = engine_build::installed_builds(&self.lib, engine);
         let current = installed.first().cloned().ok_or(Error::NoBuild { engine: engine.label().into() })?;
@@ -1109,7 +1109,7 @@ impl Updater {
         if let Some(existing) = installed.iter().find(|b| b.root != current.root && is_target_build(b, &target)) {
             step(sink, "verify", format!("checking the files of {} against its install manifest", active::dir_name(existing)));
             match self.reusable(existing, &target) {
-                Ok(()) => return Ok(self.switch_to_existing(&current, existing, &target, opts, t0)),
+                Ok(()) => return Ok(self.switch_to_existing(&current, existing, &target, opts, t0, switch)),
                 Err(why) => step(sink, "verify", format!("{} is not reused ({why}); the release is installed again", active::dir_name(existing))),
             }
         }
@@ -1122,7 +1122,7 @@ impl Updater {
         }
         let log_dir = self.lib.root().join("updates").join(format!("{}-{}-{}", crate::library::utc_compact(SystemTime::now()), engine.as_str(), target.version));
         std::fs::create_dir_all(&log_dir).at(&log_dir)?;
-        let result = self.run_update_other(&current, &target, opts, sink, &log_dir);
+        let result = self.run_update_other(&current, &target, opts, sink, &log_dir, switch);
         let mut report = match result {
             Ok(mut r) => {
                 r.elapsed_ms = t0.elapsed().as_millis() as u64;
@@ -1399,7 +1399,12 @@ impl Updater {
         })
     }
 
-    fn select_update_build(&self, engine: EngineId, new: &str, old: &str, note: &str) -> crate::error::Result<()> {
+    fn select_update_build(&self, engine: EngineId, new: &str, old: &str, note: &str,
+        switch: &mut Option<active::BasaltSwitch>) -> crate::error::Result<()> {
+        if engine == EngineId::Basalt {
+            *switch = Some(active::BasaltSwitch::select(&self.lib, new, old, note)?);
+            return Ok(());
+        }
         let pointer = active::write(&self.lib, engine, new, Some(old), note)?;
         if engine == EngineId::Polystrata {
             *self.polystrata_switch.lock().unwrap() = Some(pointer);
@@ -1416,7 +1421,7 @@ impl Updater {
     }
 
     /// The build `target` offers is already in the library: it is tested again and made active, nothing is downloaded.
-    fn switch_to_existing(&self, current: &InstalledBuild, existing: &InstalledBuild, target: &EngineTarget, opts: &UpdateOptions, t0: Instant) -> UpdateReport {
+    fn switch_to_existing(&self, current: &InstalledBuild, existing: &InstalledBuild, target: &EngineTarget, opts: &UpdateOptions, t0: Instant, switch: &mut Option<active::BasaltSwitch>) -> UpdateReport {
         let engine = current.build.engine;
         let from = current.build.version.clone();
         let to = existing.build.version.clone();
@@ -1431,7 +1436,7 @@ impl Updater {
         }
         let _ = crate::caps::record_build(&self.lib, existing);
         let (new_dir, old_dir) = (active::dir_name(existing), active::dir_name(current));
-        if let Err(e) = self.select_update_build(engine, &new_dir, &old_dir, &format!("update {from} -> {to} (already in the library)")) {
+        if let Err(e) = self.select_update_build(engine, &new_dir, &old_dir, &format!("update {from} -> {to} (already in the library)"), switch) {
             let f = OFail::new("switch", Coded::new(Code::UpdateSwitchFailed).with("detail", e.to_string()), format!("The active build could not be changed: {e}."));
             return self.failed_other(current, Some(target), f, t0, Some(log_dir));
         }
@@ -1485,7 +1490,7 @@ impl Updater {
         }
     }
 
-    fn run_update_other(&self, current: &InstalledBuild, target: &EngineTarget, opts: &UpdateOptions, sink: &dyn Progress, log_dir: &Path) -> std::result::Result<UpdateReport, UpdateOtherError> {
+    fn run_update_other(&self, current: &InstalledBuild, target: &EngineTarget, opts: &UpdateOptions, sink: &dyn Progress, log_dir: &Path, switch: &mut Option<active::BasaltSwitch>) -> std::result::Result<UpdateReport, UpdateOtherError> {
         let engine = target.engine;
         let cancelled = || sink.cancelled();
         let from = current.build.version.clone();
@@ -1641,7 +1646,7 @@ impl Updater {
         }
         let new_dir = to_ref.dir_name();
         let note = format!("update {from} -> {}", target.version);
-        if let Err(e) = self.select_update_build(engine, &new_dir, &old_dir, &note) {
+        if let Err(e) = self.select_update_build(engine, &new_dir, &old_dir, &note, switch) {
             return Err(OFail::new("switch", Coded::new(Code::UpdateSwitchFailed).with("detail", e.to_string()), format!("The active build could not be changed: {e}.")).into());
         }
         if let Some(aside) = &replaces {
@@ -2757,6 +2762,45 @@ impl From<OFail> for UpdateOtherError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn basalt_switch_owns_only_its_exact_write() {
+        let engine = EngineId::Basalt;
+        for case in ["unchanged", "another", "same", "away and back", "write failed"] {
+            let temp = tempfile::tempdir().unwrap();
+            let lib = crate::library::Library::new(temp.path());
+            let updater = Updater::new(lib.clone(), &[], None).unwrap();
+            active::write(&lib, engine, "old", Some("earlier"), "initial").unwrap();
+            // The selection seen at the switch, not a snapshot from before installation.
+            active::write(&lib, engine, "old", Some("latest"), "explicit").unwrap();
+            let mut switch = None;
+            updater.select_update_build(engine, "new", "old", "update", &mut switch).unwrap();
+            let switch = switch.unwrap();
+            switch.check().unwrap();
+            if matches!(case, "another" | "away and back") {
+                active::write(&lib, engine, "other", Some("new"), "explicit").unwrap();
+            }
+            if matches!(case, "same" | "away and back") {
+                // Match every other field, including note and previous.
+                active::write(&lib, engine, "new", Some("old"), "update").unwrap();
+            }
+            if case == "write failed" {
+                std::fs::create_dir(lib.engines_dir(engine).join("active.json.tmp")).unwrap();
+            }
+            let before = active::read(&lib, engine).unwrap();
+            let restored = switch.restore("recovery");
+            if case == "unchanged" {
+                let pointer = restored.unwrap();
+                assert_eq!(pointer.active, "old");
+                assert_eq!(pointer.previous.as_deref(), Some("latest"));
+                assert_eq!(active::read(&lib, engine), Some(pointer));
+                assert!(switch.restore("again").is_err());
+            } else {
+                assert!(restored.is_err(), "{case}");
+                assert_eq!(active::read(&lib, engine), Some(before), "{case}");
+            }
+        }
+    }
 
     #[test]
     fn a_pack_of_the_same_format_version_keeps_working_and_another_does_not() {

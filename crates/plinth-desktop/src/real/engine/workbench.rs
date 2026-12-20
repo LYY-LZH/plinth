@@ -434,8 +434,15 @@ impl Restart {
 
     /// Only a verified replacement can reach the final user-requested stop.
     pub(in crate::real) async fn resume(
-        &self, app: &Arc<App>, handle: &AppHandle, host: &Arc<EngineHost>, mut page: Instance,
+        &self, app: &Arc<App>, handle: &AppHandle, host: &Arc<EngineHost>, page: Instance,
         build: Option<BuildRef>,
+    ) -> Result<Resume, UiErr> {
+        self.resume_checked(app, handle, host, page, build, None).await
+    }
+
+    pub(in crate::real) async fn resume_checked(
+        &self, app: &Arc<App>, handle: &AppHandle, host: &Arc<EngineHost>, mut page: Instance,
+        build: Option<BuildRef>, expected: Option<&plinth_engines::active::ActivePointer>,
     ) -> Result<Resume, UiErr> {
         let _gate = app.switch_gate.lock().await;
         let _op = host.operation().await;
@@ -465,8 +472,15 @@ impl Restart {
                 start(app, req, host, layer, Some(self), || Ok(true)).await
             }
             RestartRequest::Basalt(req) => {
+                // Recheck after the operation and library gates and again at both
+                // reservation boundaries. No pointer lock is held during launch.
+                let expected = expected.ok_or_else(|| changed("missing Basalt restart selection"))?;
+                let changed_selection = || plinth_engines::active::read(&req.library, EngineId::Basalt).as_ref() != Some(expected);
+                if changed_selection() {
+                    return Err(changed("the active Basalt selection changed before restart"));
+                }
                 basalt_approved::resume(req, host, &layer, build, &self.inputs, &self.identity,
-                    || self.stopped_by_user(app)).await
+                    || self.stopped_by_user(app) || changed_selection()).await
             }
         };
         #[cfg(test)]
