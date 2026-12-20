@@ -27,6 +27,7 @@ use crate::types::{
 
 mod cache;
 mod engine;
+mod registered;
 #[cfg(test)]
 mod tests;
 
@@ -210,7 +211,7 @@ fn check_build(
 ) -> Result<control::PyEnv> {
     use crate::build_manifest::{self, ManifestState};
     inside(&lib.engines_dir(EngineId::Strata), &b.root)?;
-    inside(&b.root, &b.server_exe)?;
+    inside(&registered::package_root(b)?, &b.server_exe)?;
     if b.build.engine != EngineId::Strata
         || crate::engine_build::installed_from(&b.root).as_ref() != Some(b)
         || EngineRef::from_build(b, lib) != key.build
@@ -473,6 +474,9 @@ impl Request {
             .cloned();
         let ple_path = bundle.artifacts.get("ple").cloned();
         let mut files = bundle.outputs;
+        let package_root = registered::package_root(&b)?;
+        let import = registered::Import::open(lib, &inst.model.library_id, &mut files)?;
+        let hub = registered::hub_files(lib, inst, &path, &mut files)?;
         if let Some(auto) = bundle.artifacts.get("strata/auto-vision") {
             if vision_path.as_ref() != Some(auto) {
                 files.insert("auto-candidate".into(), auto.clone());
@@ -507,11 +511,11 @@ impl Request {
         }
         if bundle.format == ModelFormat::Gguf && bundle.conversion.is_some() {
             let exe = super::gguf_exe_of(&b);
-            inside(&b.root, &exe)?;
+            inside(&package_root, &exe)?;
             files.insert("gguf-exe".into(), exe);
         }
         if let Some(reader) = bundle.artifacts.get(control::VISION_READER) {
-            inside(&b.root, reader)?;
+            inside(&package_root, reader)?;
             files.insert("vision-reader".into(), reader.clone());
         }
         let paths: Vec<_> = model
@@ -536,15 +540,21 @@ impl Request {
         }
         let mut proof = ContentProof::new();
         let mut watched = BTreeMap::new();
+        let mut external = BTreeMap::new();
         let mut stamp = |p: &PathBuf| -> Result<FileStamp> {
-            let logical = if p == &path {
-                inst.model.library_id.clone()
-            } else if p.starts_with(lib.root().join("models")) {
-                inside(&lib.root().join("models"), p)?
+            let s = if p.starts_with(lib.root()) {
+                let models = lib.root().join("models");
+                let root = if p.starts_with(&models) { models.as_path() } else { lib.root() };
+                proof.capture(&inside(root, p)?, p)?
             } else {
-                inside(lib.root(), p)?
+                let registered = import.as_ref().ok_or("Unregistered external Strata input")?;
+                let s = registered.stamp(p, &mut proof)?;
+                external.insert(p.clone(), s.path.clone());
+                s
             };
-            let s = proof.capture(&logical, p)?;
+            if p == &path && s.path != inst.model.library_id {
+                return Err("The selected Strata library entry changed".into());
+            }
             watched.insert(p.clone(), s.clone());
             Ok(s)
         };
@@ -572,13 +582,32 @@ impl Request {
         };
         let mut stamps = BTreeMap::new();
         for (role, p) in files {
-            let f = proof.capture(&format!("strata/{role}"), &p)?;
+            let f = if let Some(expected) = hub.get(&p) {
+                let actual = match watched.get(&p) {
+                    Some(s) => s.clone(),
+                    None => proof.capture(&expected.path, &p)?,
+                };
+                if &actual != expected {
+                    return Err("Strata file differs from the native Hub manifest".into());
+                }
+                actual
+            } else {
+                proof.capture(&format!("strata/{role}"), &p)?
+            };
             watched.insert(p.clone(), f.clone());
             bundle.artifacts.insert(format!("strata/{role}"), p);
             stamps.insert(format!("strata/{role}"), f);
         }
+        if let Some(source) = &import {
+            source.recheck(&external)?;
+        }
+        if !hub.is_empty() && registered::hub_files(lib, inst, &path, &mut Files::new())? != hub {
+            return Err("Strata Hub inventory changed during preparation".into());
+        }
+        let mut file_ids = Vec::with_capacity(paths.len());
         for p in &paths {
             let id = plinth_runtime::filelock::identity_of(p).map_err(detail)?;
+            file_ids.push(id.token());
             if !locks.iter().any(|l| l.identity() == id) {
                 return Err("A Strata file changed during preparation".into());
             }
@@ -621,8 +650,9 @@ impl Request {
             &spec.files,
             &spec.env,
             &stamps,
+            &file_ids,
         ))?;
-        let artifacts = if bundle.conversion.is_some() {
+        let artifacts = if bundle.conversion.is_some() || !hub.is_empty() {
             Artifacts::Derived {
                 fingerprint: fingerprint.clone(),
                 files: stamps,
@@ -667,6 +697,8 @@ impl Request {
             gpu,
             spec,
             watched,
+            import,
+            external,
             bundle.conversion.is_some(),
             proof.clone(),
         )?;

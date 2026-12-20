@@ -200,6 +200,32 @@ fn check_files(
     Ok(())
 }
 
+// The Strata command needs the named file for format and sibling discovery.
+// A CAS shortcut is interchangeable only with that exact registered hard link.
+fn publication_model(
+    store: &InstanceStore,
+    inst: &Instance,
+    prepared: &crate::contract::Prepared,
+) -> Result<crate::instances::ModelIdentity, String> {
+    let mut model = resolve_model_identity(store.library(), &inst.model, &crate::adapter::NoProgress)
+        .map_err(|e| e.message)?;
+    if inst.engine.id == crate::EngineId::Strata
+        && model.source == crate::instances::IdentitySource::ContentStore
+        && prepared.model.first() != Some(&model.path)
+    {
+        let named = crate::manage::resolve_model(store.library(), &inst.model.library_id)
+            .map_err(|e| e.message)?;
+        if prepared.model.first() != Some(&named)
+            || plinth_runtime::filelock::identity_of(&named).map_err(detail)?
+            != plinth_runtime::filelock::identity_of(&model.path).map_err(detail)?
+        {
+            return Err("the selected Strata file no longer names the stored weights".into());
+        }
+        model.path = named;
+    }
+    Ok(model)
+}
+
 fn check_prepared(
     store: &InstanceStore,
     inst: &Instance,
@@ -235,8 +261,7 @@ fn check_prepared(
     // Resolve through the registry's model policy, including content-store
     // blobs and in-place imports. Equal bytes in another library are not a
     // substitute for the selected row and its actual locked input.
-    let model = resolve_model_identity(store.library(), &inst.model, &crate::adapter::NoProgress)
-        .map_err(|e| e.message)?;
+    let model = publication_model(store, inst, p)?;
     let first = p.model.files.first().ok_or("missing prepared model")?;
     if model.path.canonicalize().map_err(detail)? != first.canonicalize().map_err(detail)?
         || model.sha256 != id.shards[0].sha256

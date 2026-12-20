@@ -7,6 +7,8 @@ use crate::{
 use plinth_core::hash::{sha256_bytes, sha256_file};
 use std::{fs, path::Path};
 
+mod registered;
+
 struct Fixture {
     _tmp: tempfile::TempDir,
     lib: Library,

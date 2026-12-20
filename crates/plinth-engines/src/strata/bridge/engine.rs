@@ -174,6 +174,8 @@ pub(super) struct Frozen {
     devices: DeviceSet,
     spec: LaunchSpec,
     watched: BTreeMap<PathBuf, FileStamp>,
+    import: Option<registered::Import>,
+    external: BTreeMap<PathBuf, String>,
     qwen: bool,
     proof: ContentProof,
 }
@@ -187,9 +189,12 @@ impl Frozen {
         gpu: GpuPlan,
         spec: LaunchSpec,
         watched: BTreeMap<PathBuf, FileStamp>,
+        import: Option<registered::Import>,
+        external: BTreeMap<PathBuf, String>,
         qwen: bool,
         proof: ContentProof,
     ) -> Result<Self> {
+        let package = registered::package_root(b)?;
         let manifest = EngineManifest {
             schema: pec::SCHEMA,
             contract: pec::ContractVersion::V1,
@@ -197,10 +202,10 @@ impl Frozen {
             engine_id: EngineKey::from(EngineId::Strata),
             version: b.build.version.clone(),
             backend: b.build.backend,
-            build_dir: b.root.clone(),
+            build_dir: package.clone(),
             executable: b
                 .server_exe
-                .strip_prefix(&b.root)
+                .strip_prefix(&package)
                 .map_err(detail)?
                 .to_path_buf(),
             health_path: "/health".into(),
@@ -224,6 +229,8 @@ impl Frozen {
             devices,
             spec,
             watched,
+            import,
+            external,
             qwen,
             proof,
         })
@@ -233,6 +240,14 @@ impl Frozen {
             self.proof.recheck_stamp(path, stamp)?;
         }
         let p = &self.prepared;
+        if let Some(import) = &self.import {
+            import.recheck(&self.external)?;
+        }
+        for role in ["strata/engine", "strata/gguf-exe", "strata/vision-reader"] {
+            if let Some(path) = p.artifacts.get(role) {
+                inside(&self.manifest.build_dir, path)?;
+            }
+        }
         if !self.qwen {
             let mut current = Vec::new();
             for item in std::fs::read_dir(&p.artifacts["tokenizer"]).map_err(detail)? {
