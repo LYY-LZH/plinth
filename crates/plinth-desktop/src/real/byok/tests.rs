@@ -27,7 +27,7 @@ fn round_trip_exposes_only_a_reference_and_tracks_the_key_for_diagnostics() {
     assert_eq!(serde_json::to_value(read(&store).unwrap()).unwrap(), out);
     assert!(!diag::redact(&format!("failure {FAKE}")).contains(FAKE));
     assert!(!format!("{store:?}").contains(FAKE));
-    remove(&store, Remove { key_ref: first() }).unwrap();
+    remove(&store, KeyRef { key_ref: first() }).unwrap();
     assert!(store.get(SLOT).unwrap().is_none());
     assert!(!diag::redact(FAKE).contains(FAKE));
 }
@@ -44,7 +44,7 @@ fn no_silent_rebinding_or_stale_delete() {
     change.api_key = "another-fake-530".into();
     change.model = "model-2".into();
     save(&store, change, second()).unwrap();
-    assert_eq!(remove(&store, Remove { key_ref: first() }), Err(STALE));
+    assert_eq!(remove(&store, KeyRef { key_ref: first() }), Err(STALE));
     let latest = read(&store).unwrap().unwrap();
     assert_eq!(latest.key_ref, second());
     assert_eq!(latest.model, "model-2");
@@ -56,7 +56,7 @@ fn invalid_or_credential_bearing_metadata_never_reaches_the_store() {
     let store = MemorySecrets::default();
     for base in [
         "https://user:pass@host.invalid", "https://host.invalid/?key=abc",
-        "https://host.invalid/#frag", "file:///tmp", "https:///bad", "http://",
+        "https://host.invalid/#frag",
         "https://host.invalid/synthetic-530-do-not-use",
     ] {
         let mut req = input();
@@ -85,7 +85,7 @@ fn failed_write_preserves_old_binding_and_read_errors_do_not_overwrite() {
     store.fail_writes.store(false, Ordering::SeqCst);
     store.fail_reads.store(true, Ordering::SeqCst);
     assert_eq!(save(&store, input(), second()).err(), Some(STORE));
-    assert_eq!(remove(&store, Remove { key_ref: first() }), Err(STORE));
+    assert_eq!(remove(&store, KeyRef { key_ref: first() }), Err(STORE));
     store.fail_reads.store(false, Ordering::SeqCst);
     assert_eq!(read(&store).unwrap().unwrap().key_ref, first());
     store.set(SLOT, FAKE).unwrap();
@@ -135,7 +135,7 @@ impl SecretStore for Sticky {
 fn failed_os_delete_is_detected_by_readback() {
     let store = Sticky::default();
     save(&store, input(), first()).unwrap();
-    assert_eq!(remove(&store, Remove { key_ref: first() }), Err(STORE));
+    assert_eq!(remove(&store, KeyRef { key_ref: first() }), Err(STORE));
     assert_eq!(read(&store).unwrap().unwrap().key_ref, first());
 }
 
@@ -144,7 +144,7 @@ fn failed_os_delete_is_detected_by_readback() {
 fn unsupported_store_never_opens_a_plaintext_fallback() {
     assert_eq!(current().err(), Some("byok_unavailable"));
     assert_eq!(replace(input()).err(), Some("byok_unavailable"));
-    assert_eq!(delete(Remove { key_ref: first() }), Err("byok_unavailable"));
+    assert_eq!(delete(KeyRef { key_ref: first() }), Err("byok_unavailable"));
 }
 
 #[test]
@@ -166,7 +166,7 @@ fn a_replacement_with_a_different_service_requires_a_new_key_and_reference() {
     let updated = save(&store, replacement, second()).unwrap();
     assert_eq!(updated.key_ref, second());
     assert_eq!(updated.base_url, "https://other.invalid/v1");
-    assert_eq!(remove(&store, Remove { key_ref: first() }), Err(STALE));
+    assert_eq!(remove(&store, KeyRef { key_ref: first() }), Err(STALE));
 }
 
 #[derive(Debug, Default)]
@@ -222,4 +222,90 @@ fn credential_limit_counts_serialized_utf8_bytes_and_preserves_the_old_binding()
     assert_eq!(save(&store, replacement(key_len, first()), second()).err(), Some(STORE));
     assert!(store.get(SLOT).unwrap().as_deref() == Some(prior.as_str()));
     assert_eq!(read(&store).unwrap().unwrap().key_ref, first());
+}
+
+#[test]
+fn target_check_only_accepts_the_current_reference_and_returns_public_metadata() {
+    let store = MemorySecrets::default();
+    assert_eq!(checked_profile(&store, &first()).err(), Some(STALE));
+    save(&store, input(), first()).unwrap();
+    let checked = checked_profile(&store, &first()).unwrap();
+    let public = serde_json::to_value(checked).unwrap();
+    assert_eq!(public, json!({"baseUrl":input().base_url,"model":input().model,"keyRef":first()}));
+    for extra in ["model", "baseUrl", "apiKey", "messages"] {
+        let mut forged = json!({"keyRef":first()});
+        forged[extra] = json!("unexpected");
+        assert!(serde_json::from_value::<KeyRef>(forged).is_err());
+    }
+
+    let mut next = input();
+    next.previous_ref = Some(first());
+    next.base_url = "https://replacement.invalid/v1".into();
+    next.model = "new-model".into();
+    next.api_key = "fake-replacement-only".into();
+    save(&store, next, second()).unwrap();
+    assert_eq!(checked_profile(&store, &first()).err(), Some(STALE));
+    let live = checked_profile(&store, &second()).unwrap();
+    assert_eq!(live.base_url, "https://replacement.invalid/v1");
+    assert_eq!(live.model, "new-model");
+    store.fail_reads.store(true, Ordering::SeqCst);
+    assert_eq!(checked_profile(&store, &second()).err(), Some(STORE));
+    store.fail_reads.store(false, Ordering::SeqCst);
+    remove(&store, KeyRef { key_ref: second() }).unwrap();
+    assert_eq!(checked_profile(&store, &second()).err(), Some(STALE));
+}
+
+#[test]
+fn invalid_raw_urls_are_rejected_without_losing_legacy_profiles() {
+    let cases: Vec<(String, Option<String>)> = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"), "/tools/byok-url-cases.json"
+    ))).unwrap();
+    for (base_url, error) in cases {
+        let store = MemorySecrets::default();
+        let req = || Save { base_url: base_url.clone(), ..input() };
+        let Some(error) = error.as_deref() else {
+            save(&store, req(), first()).unwrap();
+            assert_eq!(preview_profile(&store, &first()).unwrap().base_url, base_url);
+            continue;
+        };
+        store.fail_writes.store(true, Ordering::SeqCst);
+        assert_eq!(save(&store, req(), first()).err(), Some(error));
+        assert!(store.get(SLOT).unwrap().is_none());
+        store.fail_writes.store(false, Ordering::SeqCst);
+        save(&store, input(), first()).unwrap();
+        let prior = store.get(SLOT).unwrap();
+        let replacement = Save { previous_ref: Some(first()), ..req() };
+        assert_eq!(save(&store, replacement, second()).err(), Some(error));
+        assert!(store.get(SLOT).unwrap() == prior);
+
+        // These malformed prefixes could be stored because the path supplied ://.
+        if error == "byok_url_prefix" && !matches!(base_url.as_str(),
+            "https:example.invalid/path://v1" | "http:/example.invalid/path://v1"
+        ) {
+            continue;
+        }
+        let legacy_path = base_url.starts_with("https://") && base_url.contains('\u{feff}');
+        if error == "byok_url_chars" && !legacy_path {
+            continue;
+        }
+        let mut legacy: Binding = serde_json::from_str(&prior.unwrap()).unwrap();
+        legacy.profile.base_url = base_url.clone();
+        let raw = serde_json::to_string(&legacy).unwrap();
+        store.set(SLOT, &raw).unwrap();
+        let public = read(&store).unwrap().unwrap();
+        assert_eq!(public.base_url, base_url);
+        assert!(!serde_json::to_string(&public).unwrap().contains(FAKE));
+        assert_eq!(preview_profile(&store, &second()).err(), Some(STALE));
+        assert_eq!(preview_profile(&store, &first()).err(), Some(error));
+        assert_eq!(remove(&store, KeyRef { key_ref: second() }), Err(STALE));
+        assert!(store.get(SLOT).unwrap().as_deref() == Some(raw.as_str()));
+        let fixed = Save { previous_ref: Some(first()), ..input() };
+        save(&store, fixed, second()).unwrap();
+        assert_eq!(preview_profile(&store, &first()).err(), Some(STALE));
+        assert_eq!(preview_profile(&store, &second()).unwrap().base_url, input().base_url);
+
+        store.set(SLOT, &raw).unwrap();
+        remove(&store, KeyRef { key_ref: first() }).unwrap();
+        assert!(read(&store).unwrap().is_none());
+    }
 }

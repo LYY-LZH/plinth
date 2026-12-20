@@ -108,14 +108,16 @@ test('dismissal erases drafts and unavailable credentials never fall back to set
   assert.deepEqual(f.calls, ['get']);
 });
 
-test('the real bridge sends only the three desktop commands with the agreed payloads', async () => {
+test('the real bridge sends the four credential commands with the agreed payloads', async () => {
   assert.deepEqual(ipc, []);
   const req = { baseUrl: saved.baseUrl, model: saved.model, apiKey: fake, previousRef: null };
   await bridge.byok();
+  await bridge.checkByokTarget(saved.keyRef);
   await bridge.saveByok(req);
   await bridge.deleteByok(saved.keyRef);
   assert.deepEqual(ipc, [
     ['byok_get', {}],
+    ['byok_check_target', { req: { keyRef: saved.keyRef } }],
     ['byok_save', { req }],
     ['byok_delete', { req: { keyRef: saved.keyRef } }],
   ]);
@@ -171,4 +173,41 @@ test('an old save cannot clear or close a reopened editor', async () => {
   assert.equal(f.dlg.open, true);
   assert.equal(f.$('#byok-model').value, 'next');
   assert.deepEqual(f.notices, []);
+});
+
+for (const [baseUrl, raw, message] of [
+  ['https:example.invalid/path://v1', 'byok_url_prefix', 'byok.url_prefix'],
+  ['https://service.invalid/team/%2E./v1', 'byok_dot_segment', 'byok.dot_segment'],
+  ['https://service.invalid/v1\ufeff', 'byok_url_chars', 'byok.url_chars'],
+]) test('legacy profile repair and confirmed removal for ' + raw, async () => {
+  const legacy = { ...saved, baseUrl };
+  for (const approved of [false, true]) {
+    const f = setup(legacy, approved);
+    await f.actions['byok-open']();
+    assert.equal(f.$('#byok-base').value, legacy.baseUrl);
+    f.$('#byok-key').value = fake;
+    f.api.saveByok = async req => {
+      assert.equal(req.baseUrl, legacy.baseUrl);
+      assert.equal(req.previousRef, saved.keyRef);
+      throw { raw };
+    };
+    await f.actions['byok-save']();
+    assert.equal(f.$('#byok-status').textContent, message);
+    assert.equal(f.$('#byok-key').value, '');
+    assert.equal(f.$('#byok-base').disabled, false);
+    assert.equal(f.$('#byok-remove').hidden, false);
+    assert.ok(!JSON.stringify([f.nodes, f.notices]).includes(fake));
+    await f.actions['byok-remove']();
+    assert.deepEqual(f.calls, approved ? ['get', 'delete'] : ['get']);
+    if (!approved) {
+      f.$('#byok-base').value = saved.baseUrl;
+      f.$('#byok-key').value = fake;
+      f.api.saveByok = async req => {
+        assert.equal(req.baseUrl, saved.baseUrl);
+        assert.equal(req.previousRef, saved.keyRef);
+      };
+      await f.actions['byok-save']();
+      assert.deepEqual(f.notices, ['common.saved']);
+    }
+  }
 });

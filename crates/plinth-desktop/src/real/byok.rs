@@ -35,7 +35,7 @@ pub struct Save {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Remove {
+pub struct KeyRef {
     key_ref: String,
 }
 
@@ -60,8 +60,7 @@ impl Binding {
             || url.query().is_some()
             || url.fragment().is_some()
             || base.contains(['\\', '@'])
-            || base.contains(char::is_whitespace)
-            || base.contains(char::is_control)
+            || has_space_or_control(base)
             || !base.split_once("://").is_some_and(|(_, rest)| !rest.starts_with('/'))
             || p.model.trim().is_empty()
             || p.model.contains(char::is_control)
@@ -89,9 +88,38 @@ fn read(store: &dyn SecretStore) -> Result<Option<Profile>> {
     Ok(Some(binding.profile))
 }
 
+fn has_space_or_control(base: &str) -> bool {
+    base.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+// Match describeService before URL parsing can collapse literal or encoded dot segments.
+// Keep this out of read(): older profiles must remain editable and removable.
+fn check_raw_url(base: &str) -> Result<()> {
+    // ECMAScript whitespace includes BOM. Rust White_Space plus C0/C1 and DEL
+    // covers the rest. Keep legacy BOM records readable for repair or removal.
+    if base.contains('\u{feff}') || has_space_or_control(base) {
+        return Err("byok_url_chars");
+    }
+    // Require the entire scheme before the first delimiter. A forgiving parser
+    // can supply missing slashes, and a proxy path can contain another ://.
+    if !base.split_once("://").is_some_and(|(scheme, rest)| {
+        (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+            && !rest.is_empty() && !rest.starts_with(['/', '?', '#', ':'])
+    }) {
+        return Err("byok_url_prefix");
+    }
+    for segment in base.split('/') {
+        if matches!(segment.to_ascii_lowercase().as_str(), "." | ".." | "%2e" | ".%2e" | "%2e." | "%2e%2e") {
+            return Err("byok_dot_segment");
+        }
+    }
+    Ok(())
+}
+
 fn save(store: &dyn SecretStore, req: Save, key_ref: String) -> Result<Profile> {
+    check_raw_url(&req.base_url)?;
     let profile = Profile {
-        base_url: req.base_url.trim().to_owned(),
+        base_url: req.base_url,
         model: req.model.trim().to_owned(),
         key_ref,
     };
@@ -115,10 +143,18 @@ fn save(store: &dyn SecretStore, req: Save, key_ref: String) -> Result<Profile> 
     Ok(binding.profile)
 }
 
-fn remove(store: &dyn SecretStore, req: Remove) -> Result<()> {
-    if read(store)?.is_none_or(|p| p.key_ref != req.key_ref) {
-        return Err(STALE);
-    }
+fn checked_profile(store: &dyn SecretStore, key_ref: &str) -> Result<Profile> {
+    read(store)?.filter(|p| p.key_ref == key_ref).ok_or(STALE)
+}
+
+fn preview_profile(store: &dyn SecretStore, key_ref: &str) -> Result<Profile> {
+    let profile = checked_profile(store, key_ref)?;
+    check_raw_url(&profile.base_url)?;
+    Ok(profile)
+}
+
+fn remove(store: &dyn SecretStore, req: KeyRef) -> Result<()> {
+    checked_profile(store, &req.key_ref)?;
     store.delete(SLOT).map_err(|_| STORE)?;
     // CredentialStore::delete is best effort, including when Windows refused the deletion.
     if store.get(SLOT).map_err(|_| STORE)?.is_some() {
@@ -161,7 +197,12 @@ pub fn replace(req: Save) -> Result<Profile> {
     })
 }
 
-pub fn delete(req: Remove) -> Result<()> {
+// A snapshot for offline selection only. Never authorize a later send with this result.
+pub fn check_target(req: KeyRef) -> Result<Profile> {
+    with_store(|store| preview_profile(store, &req.key_ref))
+}
+
+pub fn delete(req: KeyRef) -> Result<()> {
     with_store(|store| remove(store, req))
 }
 
