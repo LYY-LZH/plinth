@@ -1149,8 +1149,19 @@ fn engine_plan(app: &App, root: &Path, id: EngineId, facts: &HardwareFacts, free
     let ip = install_plan_for(&EngLibrary::new(root), id, facts).map_err(|e| errors::from_engines(&e))?;
     let dl = if needs_download { ip.download_bytes() } else { 0 };
     let big = Big { download_bytes: dl, write_bytes: 0, target: root.to_path_buf(), ledger_root: root.to_path_buf(), free_bytes: free };
+    let selected_build = installed.first().map(|b| json!({
+        "engine": b.build.engine.as_str(), "version": b.build.version, "backend": b.build.backend.as_str(),
+        "root": b.root.to_string_lossy(), "server_exe": b.server_exe.to_string_lossy(),
+    }));
+    let launch_ready = !installed.is_empty();
+    let preparable = launch_ready || !found.is_empty() || id != EngineId::Ninfer;
     Ok(json!({
-        "engine": id.as_str(), "engine_name": label(id), "installed": !installed.is_empty(),
+        "engine": id.as_str(), "engine_name": label(id), "installed": launch_ready,
+        "engine_missing": !launch_ready,
+        // Download availability is separate from launch readiness: NInfer is imported by hand.
+        "download_available": id != EngineId::Ninfer,
+        "launch_ready": launch_ready, "preparable": preparable,
+        "selected_build": selected_build,
         "link_existing": found.first().map(|f| f.root.to_string_lossy().into_owned()),
         "download_bytes": dl, "confirm": big.json(), "note": ip.note,
         "parts": ip.items.iter().map(|i| json!({ "name": i.name, "label": i.label, "bytes": i.assets.iter().map(|x| x.size).sum::<u64>(), "present": i.present })).collect::<Vec<_>>(),
@@ -1353,7 +1364,7 @@ mod tests {
     }
 
     #[test]
-    fn an_installed_build_needs_no_downloadable_package_307() {
+fn an_installed_build_needs_no_downloadable_package_307() {
         let s = source();
         let app = App::for_test(&s.app_dir);
         let hw = HardwareFacts::default();
@@ -1362,6 +1373,60 @@ mod tests {
         let plan = install_plan_blocking(&app, &s.lib, id, &hw, None).unwrap();
         assert_eq!(plan["installed"], true);
         assert_eq!(plan["download_bytes"], 0);
+    }
+
+    fn ninfer_test_build(root: &Path, version: &str, backend: plinth_engines::Backend) -> String {
+        let name = format!("{version}-{}", backend.as_str());
+        let dir = root.join("engines").join("ninfer").join(&name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ninfer-serve.exe"), format!("fixture {version} {backend:?}")).unwrap();
+        let meta = plinth_engines::engine_build::BuildMeta {
+            build: plinth_engines::BuildRef { engine: EngineId::Ninfer, version: version.into(), backend },
+            commit: None,
+            server_exe_rel: PathBuf::from("ninfer-serve.exe"),
+            linked_components: vec![], external_components: vec![], library_components: vec![],
+            imported_from: root.join("scan").join(&name),
+        };
+        plinth_engines::engine_build::write_engine_json(&dir, &meta, plinth_engines::InstallMode::Referenced, false).unwrap();
+        name
+    }
+
+    #[test]
+    fn ninfer_native_engine_plan_reports_a_missing_build_and_keeps_the_selected_one() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        let app = App::for_test(&root);
+        let hw = HardwareFacts {
+            gpus: vec![plinth_engines::GpuFacts {
+                name: "RTX 5070 Ti fixture".into(), vendor: plinth_engines::GpuVendor::Nvidia,
+                vram_total_mib: 16 * 1024, vram_free_mib: None, compute_capability: Some((12, 0)),
+                driver_version: Some("621.47".into()),
+            }],
+            ram_total_bytes: 32 << 30, ram_free_bytes: None,
+        };
+        let empty = native_install_estimate_blocking(&app, &root, EngineId::Ninfer, &hw, None).unwrap();
+        assert_eq!(empty["installed"], json!(false), "{empty}");
+        assert_eq!(empty["engine_missing"], json!(true), "{empty}");
+        assert_eq!(empty["launch_ready"], json!(false), "{empty}");
+        assert_eq!(empty["preparable"], json!(false), "there is no installer route for NInfer: {empty}");
+        assert_eq!(empty["download_available"], json!(false), "{empty}");
+        assert_eq!(empty["download_bytes"], json!(0), "{empty}");
+        assert!(empty["selected_build"].is_null(), "{empty}");
+
+        let backend = plinth_engines::Backend::Cuda13;
+        let older = ninfer_test_build(&root, "2025.1", backend);
+        ninfer_test_build(&root, "2025.2", backend);
+        let lib = EngLibrary::new(&root);
+        plinth_engines::active::write(&lib, EngineId::Ninfer, &older, None, "test selection").unwrap();
+        let selected = native_install_estimate_blocking(&app, &root, EngineId::Ninfer, &hw, None).unwrap();
+        assert_eq!(selected["installed"], json!(true), "{selected}");
+        assert_eq!(selected["launch_ready"], json!(true), "{selected}");
+        assert_eq!(selected["preparable"], json!(true), "{selected}");
+        assert_eq!(selected["selected_build"]["version"], json!("2025.1"),
+            "the active older build is the first installed build and stays selected through preparation: {selected}");
+        let adapter = make(&app, &root, EngineId::Ninfer).unwrap();
+        assert_eq!(installed_for(adapter.as_ref(), &hw).first().unwrap().build.version, "2025.1");
+        assert_eq!(plinth_engines::active::read(&lib, EngineId::Ninfer).unwrap().active, older);
     }
 
     // ---- a folder that is the source of an installed build is not offered for a second check ----

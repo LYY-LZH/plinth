@@ -324,13 +324,17 @@ pub fn card_from_probe(app: &Arc<App>, root: &std::path::Path, rep: &ProbeReport
         let file = &candidate.file;
         // A tree entry whose name is not a native pack is skipped: a malformed card must not panic the UI.
         let Some(id) = native_hub::engine(&file.path) else { continue };
-        if id == EngineId::Ninfer {
-            continue;
-        }
-        let pack = native_hub::candidate(rep, file).and_then(|pack| {
-            native_hub::support(app, root, facts, &file.path, id)?;
-            Ok(pack)
-        });
+        let pack = if rep.source == RepoSource::ModelScope && id == EngineId::Ninfer {
+            // ModelScope search is GGUF-only; a direct ModelScope NInfer link still explains the
+            // limitation on the card before preparation would refuse the pack.
+            Err(Coded::new(Code::HubPackUnavailable).with("file", file.path.as_str()).with("engine", id.label())
+                .with("detail", "NInfer native packs are downloaded from Hugging Face only; open the same model on Hugging Face."))
+        } else {
+            native_hub::candidate(rep, file).and_then(|pack| {
+                native_hub::support(app, root, facts, &file.path, id)?;
+                Ok(pack)
+            })
+        };
         let size = pack.as_ref().map_or(file.size, |p| p.files.iter().map(|f| f.size).sum());
         files.push(json!({
             "name": file.path, "native_engine": id.as_str(), "variant_id": file.path, "revision": rep.revision,
@@ -949,7 +953,7 @@ async fn search_page_with_budget(app: &Arc<App>, query: &str, sort: &str, cursor
     for kind in kinds {
         let hits = match kind {
             RepoSource::HuggingFace => match app.hub_client() {
-                Ok(c) => discovery::search_gguf(&c, q, SEARCH_HITS_PER_REGISTRY).await.map_err(|e| errors::from_hub(&e)),
+                Ok(c) => discovery::search_models(&c, q, SEARCH_HITS_PER_REGISTRY).await.map_err(|e| errors::from_hub(&e)),
                 Err(e) => Err(e),
             },
             RepoSource::ModelScope => match app.ms_client() {

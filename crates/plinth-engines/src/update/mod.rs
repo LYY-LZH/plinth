@@ -575,7 +575,11 @@ impl Updater {
     }
 
     fn blank(&self, engine: EngineId) -> EngineUpdateInfo {
-        let (support, note) = (UpdateSupport::Automatic, None::<String>);
+        let (support, note) = if engine == EngineId::Ninfer {
+            (UpdateSupport::ManualImportOnly, Some("NInfer is used in place from your existing folder and is not downloaded or updated by Plinth.".into()))
+        } else {
+            (UpdateSupport::Automatic, None::<String>)
+        };
         EngineUpdateInfo {
             engine,
             label: engine.label().into(),
@@ -1239,6 +1243,15 @@ mod tests {
         assert_eq!(std::fs::read(&dest).unwrap(), vec![5u8; 12_000]);
         let seen = seen.lock().unwrap();
         assert!(!seen.is_empty() && seen.iter().all(|l| l.contains(&origin)), "every request went through the proxy: {seen:?}");
+    }
+
+    #[test]
+    fn ninfer_update_check_keeps_manual_mode() {
+        let t = tempfile::tempdir().unwrap();
+        let u = Updater::new(Library::new(t.path()), &[], None).unwrap();
+        let info = u.check(EngineId::Ninfer, true);
+        assert_eq!(info.support, UpdateSupport::ManualImportOnly);
+        assert!(info.update_available == false);
     }
 
     fn target(name: &str, size: u64, sha: Option<&str>, trust: ChecksumTrust) -> TargetAsset {

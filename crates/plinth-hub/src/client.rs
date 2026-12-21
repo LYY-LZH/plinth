@@ -484,7 +484,7 @@ impl crate::registry::RepoApi for HfClient {
     }
 
     fn search<'a>(&'a self, query: &'a str, limit: usize) -> crate::registry::BoxFuture<'a, Result<Vec<crate::discovery::ModelHit>>> {
-        Box::pin(async move { crate::discovery::search_gguf(self, query, limit).await })
+        Box::pin(async move { crate::discovery::search_models(self, query, limit).await })
     }
 
     fn resolve_revision<'a>(&'a self, repo: &'a str, rev: &'a str) -> crate::registry::BoxFuture<'a, Result<Option<String>>> {

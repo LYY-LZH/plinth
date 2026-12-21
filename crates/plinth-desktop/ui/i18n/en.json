@@ -2570,6 +2570,7 @@
   "prepare.download_progress": "Download progress",
   "prepare.download_reuse": "Download · reuse",
   "prepare.downloads_the_files_you_need": "Downloads the files you need to the chosen location and verifies their fingerprints (hashes) to make sure nothing went wrong. Identical files are stored once.",
+  "prepare.engine_missing": "Not installed",
   "prepare.eta_calculating": "Measuring the remaining time…",
   "prepare.eta_left": "{eta_s} left",
   "prepare.eyebrow": "Check · Download · Start",

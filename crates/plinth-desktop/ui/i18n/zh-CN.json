@@ -2570,6 +2570,7 @@
   "prepare.download_progress": "下载进度",
   "prepare.download_reuse": "下载 · 复用",
   "prepare.downloads_the_files_you_need": "把需要的文件下载到你选的位置，并核对文件指纹（哈希）确认没有出错。内容相同的文件只保存一份",
+  "prepare.engine_missing": "未安装",
   "prepare.eta_calculating": "正在估算剩余时间…",
   "prepare.eta_left": "剩余 {eta_s}",
   "prepare.eyebrow": "Install · Prepare",

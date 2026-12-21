@@ -1053,25 +1053,38 @@ async fn plan_native_hub(app: &Arc<App>, root: &Path, hw: &plinth_runtime::Hardw
     if rep.source == RepoSource::ModelScope {
         return Err(errors::coded_string(&Coded::new(Code::HubInput).with(
             "detail",
-            "native packs (.strata/.basalt) are downloaded from Hugging Face only; choose the same model on Hugging Face for its pack",
+            "native packs (.strata/.basalt/.ninfer) are downloaded from Hugging Face only; choose the same model on Hugging Face for its pack",
         )));
     }
     let id = pack.engine;
     if id == plinth_engines::EngineId::Strata {
         native_hub::inspect_strata(app, &rep.repo, &rep.revision, file).await?;
+    } else if id == plinth_engines::EngineId::Ninfer {
+        // Inspection returns the full file set declared by the pack directory, including
+        // continuations whose names do not follow the optional `.part-NNNN` convention.
+        let selected = native_hub::inspect_ninfer(app, &rep.repo, &rep.revision, file, &rep.repo_files).await?;
+        return finish_native_plan(app, root, hw, facts, rep, file, id, selected).await;
     }
+    let selected: Vec<plinth_hub::repo::RepoFile> = pack.files.iter().map(|f| (*f).clone()).collect();
+    finish_native_plan(app, root, hw, facts, rep, file, id, selected).await
+}
+
+async fn finish_native_plan(
+    app: &Arc<App>, root: &Path, hw: &plinth_runtime::HardwareProfile, facts: &plinth_engines::HardwareFacts,
+    rep: &plinth_hub::ProbeReport, file: &str, id: plinth_engines::EngineId, selected: Vec<plinth_hub::repo::RepoFile>,
+) -> Result<Value, String> {
     let free = free_bytes_for(hw, root);
     let (a, r, f) = (app.clone(), root.to_path_buf(), facts.clone());
     let install = tokio::task::spawn_blocking(move || qeng::native_install_estimate_blocking(&a, &r, id, &f, free)).await.map_err(|e| e.to_string())?.map_err(|e| e.plain())?;
     let engine_bytes = install["download_bytes"].as_u64().unwrap_or(0);
-    let files: Vec<_> = pack.files.iter().map(|f| (f.path.clone(), f.size, f.sha256.clone())).collect();
+    let files: Vec<_> = selected.iter().map(|f| (f.path.clone(), f.size, f.sha256.clone())).collect();
     let space = space::plan(root, &rep.repo, &rep.revision, &files, Some(file), 0);
     let (fetch, reuse, free) = (space.fetch, space.reuse, space.volumes[0].free);
     let downloads: Vec<Value> = files.iter().zip(&space.hits).map(|((name, size, _), hit)| {
         json!({ "name": name, "size_gb": gb(*size), "reuse": hit })
     }).collect();
     let write = if id == plinth_engines::EngineId::Strata {
-        plinth_engines::write_estimate::native_tokenizer_upper_bound(pack.files.iter().skip(2).map(|f| f.size).fold(0, u64::saturating_add))
+        plinth_engines::write_estimate::native_tokenizer_upper_bound(selected.iter().skip(2).map(|f| f.size).fold(0, u64::saturating_add))
     } else { 0 };
     let big = Big { download_bytes: fetch, write_bytes: 0, target: root.to_path_buf(), ledger_root: root.to_path_buf(), free_bytes: free };
     let start_big = Big { download_bytes: fetch.saturating_add(engine_bytes), write_bytes: write, ..big.clone() };
@@ -1089,7 +1102,10 @@ async fn plan_native_hub(app: &Arc<App>, root: &Path, hw: &plinth_runtime::Hardw
         "space": space, "disk_needed_gb": gb(space.volumes[0].peak), "free_gb": free.map(gb),
         "native_download": { "engine_bytes": engine_bytes, "start_confirm": start_big.json(), "start_problems": start_problems },
         "ok": problems.is_empty(), "problems": problems, "confirm": big.json(), "engine_install": {
-            "needed": install["installed"] == false, "label": id.label(), "size_mb": engine_bytes / 1_000_000
+            "needed": install["installed"] == false, "label": id.label(), "size_mb": engine_bytes / 1_000_000,
+            "engine_missing": install["engine_missing"], "download_available": install["download_available"],
+            "launch_ready": install["launch_ready"], "preparable": install["preparable"],
+            "note": install["note"], "link_existing": install["link_existing"], "selected_build": install["selected_build"],
         },
         "steps": [
             { "key": "check", "label_key": "prepare.step.check", "detail": m(Code::PlanStepCheck) },

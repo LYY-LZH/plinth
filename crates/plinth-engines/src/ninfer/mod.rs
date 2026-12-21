@@ -305,6 +305,40 @@ fn required_framing(root: &serde_json::Value, path: &Path) -> Result<u64> {
     Ok(total)
 }
 
+/// The files declared by a v3 directory, after validating the same required framing the local
+/// reader enforces. Hub inspection uses this before downloading so a readable JSON header with a
+/// truncated payload is never offered as a model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryLayout {
+    pub entry_payload_bytes: u64,
+    pub continuations: Vec<(String, u64)>,
+}
+
+pub fn validate_directory_json(json: &serde_json::Value) -> std::result::Result<DirectoryLayout, String> {
+    let display_path = Path::new("NInfer pack");
+    required_framing(json, display_path).map_err(|e| e.to_string())?;
+    let files = json["files"].as_array().expect("required_framing validated files");
+    let entry_payload_bytes = files[0]["payload_bytes"].as_u64().expect("required_framing validated payload_bytes");
+    let continuations = files.iter().skip(1)
+        .map(|f| (f["path"].as_str().expect("required_framing validated path").to_string(),
+                  f["payload_bytes"].as_u64().expect("required_framing validated payload_bytes")))
+        .collect();
+    Ok(DirectoryLayout { entry_payload_bytes, continuations })
+}
+
+pub fn directory_payload_start(json_len: u64) -> Option<u64> {
+    FIXED_HEADER_BYTES.checked_add(json_len).and_then(|end| end.checked_add(PAYLOAD_ALIGNMENT - 1))
+        .map(|end| end / PAYLOAD_ALIGNMENT * PAYLOAD_ALIGNMENT)
+}
+
+pub fn expected_entry_file_bytes(json_len: u64, entry_payload_bytes: u64) -> Option<u64> {
+    directory_payload_start(json_len)?.checked_add(entry_payload_bytes)
+}
+
+pub fn expected_continuation_file_bytes(payload_bytes: u64) -> Option<u64> {
+    PAYLOAD_ALIGNMENT.checked_add(payload_bytes)
+}
+
 /// Read and validate the v3 framing and every payload member. A readable JSON header alone is
 /// not enough to register a model: truncated weights must fail here, before launch.
 fn read_pack(path: &Path) -> Result<PackDirectory> {
@@ -509,26 +543,35 @@ impl EngineAdapter for NinferAdapter {
         // registration and never let a second source silently replace the first receipt.
         let _destination = lock_destination(&self.library, EngineId::Ninfer, &dir_name)?;
         let dest = self.library.build_dir(EngineId::Ninfer, &dir_name);
-        if let Some(done) = crate::engine_build::installed_from(&dest) {
+        let done = if let Some(done) = crate::engine_build::installed_from(&dest) {
             if same_exe(&done.server_exe, &found.server_exe) {
-                return Ok(done);
+                done
+            } else {
+                return Err(Error::ImportConflict(format!(
+                    "the NInfer registration '{}' already references {}. Importing {} would replace that registration while leaving both sources on disk. Remove the old registration first or give the other build a distinct versioned executable name.",
+                    dir_name, done.server_exe.display(), found.server_exe.display()
+                )));
             }
-            return Err(Error::ImportConflict(format!(
-                "the NInfer registration '{}' already references {}. Importing {} would replace that registration while leaving both sources on disk. Remove the old registration first or give the other build a distinct versioned executable name.",
-                dir_name, done.server_exe.display(), found.server_exe.display()
-            )));
-        }
-        let items = vec![LinkItem { from: found.root.clone(), to: PathBuf::from(".") }];
-        let meta = BuildMeta {
-            build,
-            commit: found.commit.clone(),
-            server_exe_rel: PathBuf::from(found.server_exe.file_name().unwrap_or_default()),
-            linked_components: Vec::new(),
-            external_components: vec![("dir".into(), found.root.clone())],
-            library_components: Vec::new(),
-            imported_from: found.root.clone(),
+        } else {
+            let items = vec![LinkItem { from: found.root.clone(), to: PathBuf::from(".") }];
+            let meta = BuildMeta {
+                build,
+                commit: found.commit.clone(),
+                server_exe_rel: PathBuf::from(found.server_exe.file_name().unwrap_or_default()),
+                linked_components: Vec::new(),
+                external_components: vec![("dir".into(), found.root.clone())],
+                library_components: Vec::new(),
+                imported_from: found.root.clone(),
+            };
+            write_referenced(&dest, &meta, &items)?
         };
-        write_referenced(&dest, &meta, &items)
+        // An explicit import is the moment the selected executable answered its start-up test:
+        // record what its --help and binary advertise so the parameter page can configure the
+        // first launch without probing during passive catalog reads. A failed probe stays unknown.
+        if known_for_build(&done).is_none() {
+            discover_for_build(&done, true);
+        }
+        Ok(done)
     }
 
     fn installed(&self) -> Vec<InstalledBuild> {
@@ -719,6 +762,7 @@ fn device_binding(hw: &HardwareFacts, opts: &LaunchOptions, caps: &Capabilities)
     } else if ordinals.len() == 1 {
         if caps.has("--device") {
             GpuPlan::one_of(requested.clone(), Supported::OneDevice { flag: "--device" }, selected.indices[0], vec!["--device".into(), ordinals[0].to_string()])
+                .with_env(vec![("CUDA_DEVICE_ORDER".into(), "PCI_BUS_ID".into())])
         } else {
             GpuPlan::one_of(requested.clone(), Supported::ChoosesItself, selected.indices[0], Vec::new())
                 .with_env(GpuPlan::cuda_visibility(&ordinals))
@@ -732,6 +776,7 @@ fn device_binding(hw: &HardwareFacts, opts: &LaunchOptions, caps: &Capabilities)
             selected.clone(),
             vec!["--devices".into(), list],
         )
+        .with_env(vec![("CUDA_DEVICE_ORDER".into(), "PCI_BUS_ID".into())])
     } else {
         GpuPlan::engine_chooses(
             requested.clone(),
@@ -1010,11 +1055,6 @@ fn launch_plan_warnings(build: &InstalledBuild, opts: &LaunchOptions, has_vision
     if matches!(t.devices, Some(Devices::Cpu)) {
         warnings.push("NInfer needs an NVIDIA GPU; the CPU device choice is ignored.".into());
     }
-    if let Some(Devices::Cards(cards)) = &t.devices {
-        if cards.len() > 1 && cfg!(windows) {
-            warnings.push(format!("NInfer takes one --device on Windows; using card {} from the selected list.", cards[0]));
-        }
-    }
     if t.ninfer_disk_kv_gib.is_some() && t.ninfer_disk_kv_path.is_none() {
         warnings.push("The disk KV size only takes effect together with a disk KV path; fill in the disk KV path too.".into());
     }
@@ -1210,7 +1250,7 @@ mod tests {
         assert!(!spec.args.iter().any(|a| a == "--derive-session-keys"));
         assert!(!spec.args.iter().any(|a| a == "--auto-long-anchors"));
         assert_eq!(spec.args[spec.args.len() - 2..], ["--custom", "1"]);
-        assert!(spec.env.is_empty());
+        assert_eq!(spec.env.get("CUDA_DEVICE_ORDER").map(String::as_str), Some("PCI_BUS_ID"));
     }
 
     #[test]
@@ -1406,6 +1446,28 @@ mod tests {
     }
 
     #[test]
+    fn explicit_import_records_probed_capabilities_for_the_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        // The fake engine helper answers `--help` with NInfer options when copied under a
+        // ninfer-serve*.exe name, proving import runs the selected executable once and stores
+        // the answer where the passive catalog lookup can read it.
+        let helper = crate::contract::fake::helper_executable();
+        if !helper.is_file() {
+            return;
+        }
+        std::fs::copy(&helper, source.join("ninfer-serve-120a.exe")).unwrap();
+        let adapter = NinferAdapter::new(Library::new(dir.path().join("library"))).with_scan_dir(source.clone(), "test");
+        let found = adapter.discover_existing_readonly().into_iter().find(|f| f.version == "120a").unwrap();
+        let imported = adapter.import(&found, &crate::adapter::NoProgress).unwrap();
+        let caps = discover_for_build(&imported, false);
+        assert!(caps.probed, "import should have recorded the selected executable's --help capabilities");
+        assert!(caps.has("--device") && caps.has("--devices"));
+        assert!(known_for_build(&imported).is_some());
+    }
+
+    #[test]
     fn explicit_devices_use_cuda_ordinals_and_match_the_gpu_plan() {
         let hw = mixed_hardware();
         let adapter = NinferAdapter::new(Library::new(std::env::temp_dir()));
@@ -1416,6 +1478,8 @@ mod tests {
         assert_eq!(value_after(&spec.args, "--device").as_deref(), Some("0"), "the second overall card is the first NVIDIA card");
         assert_eq!(plan.effective.indices, [1]);
         assert_eq!(plan.args, ["--device", "0"]);
+        assert_eq!(plan.env, [("CUDA_DEVICE_ORDER".into(), "PCI_BUS_ID".into())]);
+        assert_eq!(spec.env.get("CUDA_DEVICE_ORDER").map(String::as_str), Some("PCI_BUS_ID"));
 
         let p = prepared_with(Tuning { devices: Some(Devices::Cards(vec![1, 2])), ..Default::default() }, Vec::new());
         let spec = adapter.launch_spec_with(&p, &preset(PresetId::Balanced), &caps, true, true, &hw);
@@ -1423,6 +1487,33 @@ mod tests {
         assert_eq!(value_after(&spec.args, "--devices").as_deref(), Some("0,1"));
         assert_eq!(plan.effective.indices, [1, 2]);
         assert_eq!(plan.args, ["--devices", "0,1"]);
+        assert_eq!(plan.env, [("CUDA_DEVICE_ORDER".into(), "PCI_BUS_ID".into())]);
+        assert_eq!(spec.env.get("CUDA_DEVICE_ORDER").map(String::as_str), Some("PCI_BUS_ID"));
+    }
+
+    #[test]
+    fn custom_preset_context_is_kept_when_unchanged() {
+        let adapter = NinferAdapter::new(Library::new(std::env::temp_dir()));
+        let mut p = prepared_with(Tuning::default(), Vec::new());
+        p.options.context = Some(24_576);
+        let spec = adapter.launch_spec_with(&p, &preset(PresetId::LongContext), &full_caps(false), true, true, &mixed_hardware());
+        assert_eq!(value_after(&spec.args, "--max-context").as_deref(), Some("24576"));
+    }
+
+    #[test]
+    fn automatic_loading_with_several_gpus_keeps_ninfer_device_choice() {
+        let hw = mixed_hardware();
+        let adapter = NinferAdapter::new(Library::new(std::env::temp_dir()));
+        let p = prepared_with(Tuning::default(), Vec::new());
+        let caps = full_caps(false);
+        let spec = adapter.launch_spec_with(&p, &preset(PresetId::Balanced), &caps, true, true, &hw);
+        let (args, env, plan) = device_binding(&hw, &p.options, &caps);
+        assert!(args.is_empty(), "automatic loading leaves the card choice to NInfer: {args:?}");
+        assert!(env.is_empty(), "automatic loading binds no CUDA visibility: {env:?}");
+        assert!(matches!(plan.supported, crate::gpuplan::Supported::ChoosesItself));
+        assert_eq!(plan.assumed.indices, [1], "the assumed default is the first NVIDIA card, not the Intel adapter");
+        assert!(!spec.args.iter().any(|a| a == "--device" || a == "--devices"));
+        assert!(spec.env.is_empty());
     }
 
     #[test]

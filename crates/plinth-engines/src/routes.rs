@@ -129,7 +129,14 @@ pub(crate) async fn handle(me: &Arc<Inner>, method: &str, sub: &str, query: &str
                     })
                     .await
                     .unwrap_or_default();
-                    json!({ "schemaVersion": crate::launchfile::SCHEMA_VERSION, "engine": id, "native": native, "owned_flags": crate::types::extra_args::owned_flags(id), "params": crate::params::catalog_with(id, native, &facts) })
+                    json!({
+                        "schemaVersion": crate::launchfile::SCHEMA_VERSION,
+                        "engine": id,
+                        "native": native,
+                        "owned_flags": crate::types::extra_args::owned_flags(id),
+                        "params": crate::params::catalog_with(id, native, &facts),
+                        "ninfer_caps": if id == crate::types::EngineId::Ninfer { facts.ninfer.as_ref().map(|n| &n.caps) } else { None },
+                    })
                 }
             }))
         }

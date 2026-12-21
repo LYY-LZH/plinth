@@ -84,6 +84,45 @@ pub async fn search_gguf(client: &HfClient, query: &str, limit: usize) -> Result
     list(client, &format!("filter=gguf&search={}&sort=downloads&limit={limit}", pct_encode(query, false))).await
 }
 
+/// Native NInfer repositories (`library_name: ninfer`) matching free text, most downloaded first.
+pub async fn search_ninfer(client: &HfClient, query: &str, limit: usize) -> Result<Vec<ModelHit>> {
+    list(client, &format!("filter=ninfer&search={}&sort=downloads&limit={limit}", pct_encode(query, false))).await
+}
+
+/// One list from several search answers: one entry per repository (ids are case-insensitive), taking
+/// turns between the answers so each format's best matches stay near the top instead of the larger
+/// registry burying the other one.
+pub fn merge_hits(lists: Vec<Vec<ModelHit>>) -> Vec<ModelHit> {
+    let mut seen = std::collections::HashSet::new();
+    let lists: Vec<Vec<ModelHit>> = lists
+        .into_iter()
+        .map(|list| list.into_iter().filter(|h| seen.insert(h.id.to_ascii_lowercase())).collect())
+        .collect();
+    let longest = lists.iter().map(Vec::len).max().unwrap_or(0);
+    let mut merged = Vec::new();
+    for i in 0..longest {
+        for list in &lists {
+            if let Some(hit) = list.get(i) {
+                merged.push(hit.clone());
+            }
+        }
+    }
+    merged
+}
+
+/// GGUF and native NInfer repositories matching free text, merged so both formats stay visible. A
+/// failure of one search is ignored while the other answers, so a registry that rejects the NInfer
+/// filter never hides the GGUF hits.
+pub async fn search_models(client: &HfClient, query: &str, limit: usize) -> Result<Vec<ModelHit>> {
+    let (gguf, ninfer) = tokio::join!(search_gguf(client, query, limit), search_ninfer(client, query, limit));
+    match (gguf, ninfer) {
+        (Ok(g), Ok(n)) => Ok(merge_hits(vec![g, n])),
+        (Ok(g), Err(_)) => Ok(g),
+        (Err(_), Ok(n)) => Ok(n),
+        (Err(e), Err(_)) => Err(e),
+    }
+}
+
 /// Probe search hits until `target` of them succeed, the hits run out, or `deadline` passes.
 ///
 /// A search page shows `target` cards, but a hit can fail to probe (no runnable
@@ -267,6 +306,29 @@ mod tests {
         let v: Value = serde_json::from_str(r#"{"id":"a/c","tags":[]}"#).unwrap();
         assert_eq!(parse_hit(&v).unwrap().base_model, None);
         assert!(parse_hit(&serde_json::json!({"nope":1})).is_none());
+    }
+
+    #[test]
+    fn merged_search_keeps_one_entry_per_repository_and_takes_turns_between_formats() {
+        let mk = |id: &str, downloads: u64, is_gguf: bool| ModelHit {
+            id: id.into(),
+            downloads,
+            likes: 0,
+            trending_score: None,
+            pipeline_tag: None,
+            library_name: None,
+            created_at: None,
+            is_gguf,
+            base_model: None,
+            relation: None,
+            quant_tags: vec![],
+        };
+        let gguf = vec![mk("neroued/Qwen3.8-27B-NInfer", 100, true), mk("unsloth/Qwen3.8-27B-GGUF", 500, true)];
+        let ninfer = vec![mk("NEROUED/qwen3.8-27b-ninfer", 100, false), mk("WaveCut/Qwen4-35B-A3B-NInfer-all", 300, false)];
+        let merged = merge_hits(vec![gguf, ninfer]);
+        let ids: Vec<&str> = merged.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(ids, vec!["neroued/Qwen3.8-27B-NInfer", "WaveCut/Qwen4-35B-A3B-NInfer-all", "unsloth/Qwen3.8-27B-GGUF"]);
+        assert!(merged[0].is_gguf, "a repository found by both searches keeps the first entry for its id");
     }
 
     #[test]

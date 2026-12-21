@@ -13,6 +13,7 @@ import { H, ask, exactIdOf, fitNow, fitText, rawDetails, extraRows, ensureModels
 import { kvOptions as kvOptionsOf, basaltPreview, engineKvWord, notesHtml, kvAccepted, kvAcceptedOptions } from '../kv.js';
 import { api } from '../api.js';
 import { t, th, ta, raw } from '../i18n.js';
+import { ninferDeviceBinding, ninferRingEnv, shellEnvPrefix } from '../ninfercmd.js';
 
 const el = () => $('[data-view=params]');
 const ID_RE = /^#\/models\/params\/(.+)$/;
@@ -23,7 +24,7 @@ let pendingUpdate = false;
 // field out, so a file that sets nothing starts exactly what Plinth would choose for this PC and engine.
 const T = {
   id: '', repo: '', file: '', entry: null, engine: 'llama_cpp', preset: 'balanced', alias: '', embedding: false,
-  vals: null, saved: '', probe: null, catalog: [], loadedFor: '', file_: null, fingerprint: null, conflict: null, revision: null,
+  vals: null, saved: '', probe: null, catalog: [], ninferCaps: null, loadedFor: '', file_: null, fingerprint: null, conflict: null, revision: null,
   keep: {}, touched: new Set(), busy: false, err: '', extraErr: '', q: '', path: '', fileOpen: false, advOpen: false,
 };
 
@@ -242,6 +243,8 @@ function defaultsCtx(preset = T.preset) {
   // 8192 otherwise) is a *recommendation*, not the number a start writes: showing it as the value made the page and the
   // first start disagree, and a save turned the suggestion into a setting nobody made.
   if (T.engine === 'basalt') return preset === 'low_vram' ? 1024 : 2048;
+  // NInfer's generated presets carry their own context length (ninfer::preset_values).
+  if (T.engine === 'ninfer') return preset === 'long_context' ? 32768 : preset === 'low_vram' ? 8192 : 16384;
   return recommendedCtx();
 }
 
@@ -273,7 +276,7 @@ function toFile() {
     // saving something else (an alias, a tuning field) never turns an explicit value into a slider step. A page that shows
     // Plinth's own default (nothing was touched and the file states none) writes no context at all: the start uses the
     // adapter's default for the preset, which is what the page and the preview show, and no recommendation becomes a setting.
-    context: T.touched.has('ctx') ? (Number(v.ctx) || null) : (T.keep.ctx != null ? Number(T.keep.ctx) : (T.engine === 'basalt' ? null : (Number(v.ctx) || null))),
+    context: T.touched.has('ctx') ? (Number(v.ctx) || null) : (T.keep.ctx != null ? Number(T.keep.ctx) : ((T.engine === 'basalt' || T.engine === 'ninfer') ? null : (Number(v.ctx) || null))),
     alias: String(v.alias || '').trim() || null,
     embedding: !!v.embedding,
     extra_args: [...(v.extra_args || [])],
@@ -495,6 +498,7 @@ async function load() {
 
 async function loadCatalog() {
   T.catalog = [];
+  T.ninferCaps = null;
   T.owned = [];
   const model = T.id, generation = stateGeneration;
   try {
@@ -502,6 +506,7 @@ async function loadCatalog() {
     if (model !== T.id || generation !== stateGeneration) return;
     T.owned = r?.owned_flags || [];
     T.catalog = r?.params || [];
+    T.ninferCaps = T.engine === 'ninfer' ? (r?.ninfer_caps || null) : null;
   } catch { /* the local catalog remains available */ }
 }
 
@@ -861,13 +866,14 @@ function ninferPreview(v, name, extra, quote) {
   const kvText = cap ? (/^auto$/i.test(cap) ? 'auto' : String(Math.max(1024, num(cap, presetKv)))) : String(presetKv);
   const numericKv = /^auto$/i.test(kvText) ? null : Number(kvText);
   const parallel = Math.max(1, num(v.parallel, 1));
-  const ringKnown = catOk('tuning.ninfer_kv_ring');
+  const caps = T.ninferCaps;
+  const ringKnown = caps ? caps.kvmem_ring === true : catOk('tuning.ninfer_kv_ring');
   const ringExplicit = v.ninfer_kv_ring === 'on' || String(v.ninfer_kv_ring_window ?? '').trim() !== '' || String(v.ninfer_kv_ring_retrieve ?? '').trim() !== '';
   const ringAuto = ringKnown && numericKv != null && numericKv < ctx && parallel === 1;
   const ringActive = ringKnown && v.ninfer_kv_ring !== 'off' && (ringExplicit || ringAuto);
   const a = ['ninfer-serve.exe', quote(name), '--host', '127.0.0.1', '--port', 1221, '--model-id', quote(v.alias || name.replace(/\.ninfer$/i, '')), '--max-context', ctx];
-  const cards = Array.isArray(v.devices) ? v.devices.filter((x) => Number.isFinite(Number(x))) : [];
-  if (cards.length) a.push('--device', cards[0]);
+  const binding = ninferDeviceBinding(v.devices, S.hw?.gpus || [], caps);
+  a.push(...binding.args);
   if (catOk('tuning.ninfer_kv_capacity')) a.push('--kv-capacity', kvText);
   if (catOk('tuning.ninfer_kv_dtype')) a.push('--kv-dtype', word(v.ninfer_kv_dtype, 'k8v4'));
   const kvCap = num(v.ninfer_kv_capacity, presetKv);
@@ -887,7 +893,7 @@ function ninferPreview(v, name, extra, quote) {
   if (catOk('tuning.ninfer_default_max_tokens')) a.push('--default-max-tokens', num(v.ninfer_default_max_tokens, table.max));
   if (catOk('tuning.ninfer_reasoning_effort')) a.push('--default-reasoning-effort', word(v.ninfer_reasoning_effort, 'none'));
   if (catOk('tuning.parallel')) a.push('--max-concurrency', ringActive ? 1 : parallel);
-  if (catOk('tuning.ninfer_max_shared_prefixes')) a.push('--max-shared-prefixes', num(v.ninfer_max_shared_prefixes, ringActive ? 0 : 7));
+  if (catOk('tuning.ninfer_max_shared_prefixes')) a.push('--max-shared-prefixes', ringActive ? 0 : num(v.ninfer_max_shared_prefixes, 7));
   if (catOk('tuning.ninfer_presence_penalty')) a.push('--presence-penalty', word(v.ninfer_presence_penalty, '0'));
   if (catOk('tuning.ninfer_temperature')) a.push('--temperature', word(v.ninfer_temperature, '0.8'));
   if (catOk('tuning.ninfer_top_p')) a.push('--top-p', word(v.ninfer_top_p, '0.9'));
@@ -917,7 +923,11 @@ function ninferPreview(v, name, extra, quote) {
     if (v.ninfer_disk_kv_restore === 'on' && catOk('tuning.ninfer_disk_kv_restore')) a.push('--disk-kv-restore');
   }
   for (const x of extra) a.push(quote(x));
-  return a.join(' ');
+  const window = Math.max(1024, num(v.ninfer_kv_ring_window, numericKv != null ? numericKv : Math.min(ctx, 16384)));
+  const retrieve = String(v.ninfer_kv_ring_retrieve ?? '').trim() === '' ? null : num(v.ninfer_kv_ring_retrieve, 0);
+  const env = [...binding.env, ...ninferRingEnv(caps, ringActive, window, retrieve)];
+  const windows = /windows/i.test(String(S.hw?.os || (typeof navigator !== 'undefined' ? navigator.platform : '') || ''));
+  return shellEnvPrefix(env, windows) + a.join(' ');
 }
 
 export function argv() {
@@ -1665,7 +1675,7 @@ export function onInput(e) {
     T.preset = box.value;
     // With no length of its own, a Basalt page shows (and its config would use) the default of the preset it just picked:
     // its own default follows the preset, so the field follows it here; a length the person set stays theirs.
-    if (T.engine === 'basalt' && !T.touched.has('ctx') && T.keep.ctx == null) T.vals.ctx = defaultsCtx();
+    if ((T.engine === 'basalt' || T.engine === 'ninfer') && !T.touched.has('ctx') && T.keep.ctx == null) T.vals.ctx = defaultsCtx();
     return render();
   }
   if (box.id === 'p-devices-mode') {

@@ -1,0 +1,67 @@
+// NInfer command preview helpers: mixed-vendor CUDA ordinals, capability-aware device binding,
+// KV-ring environment variables, and the shell prefix the copy action puts in front of argv.
+// Run: node --test tools/test-ninfercmd.mjs
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { ninferDeviceBinding, ninferRingEnv, shellEnvPrefix } from '../ui/js/ninfercmd.js';
+
+const GPUS = [
+  { name: 'Intel Arc', vendor: 'intel', engine_index: 0 },
+  { name: 'NVIDIA helper', vendor: 'nvidia', engine_index: 1 },
+  { name: 'NVIDIA render', vendor: 'nvidia', engine_index: 2 },
+];
+const CAPS = { probed: true, flags: ['--device', '--devices'], kvmem_ring: true, host_pageable: true, host_backed_reuse: true, ternary_fast: true };
+
+test('explicit cards become CUDA ordinals within the NVIDIA cards', () => {
+  assert.deepEqual(ninferDeviceBinding([1], GPUS, CAPS), {
+    args: ['--device', '0'],
+    env: [['CUDA_DEVICE_ORDER', 'PCI_BUS_ID']],
+  });
+  assert.deepEqual(ninferDeviceBinding([1, 2], GPUS, CAPS), {
+    args: ['--devices', '0,1'],
+    env: [['CUDA_DEVICE_ORDER', 'PCI_BUS_ID']],
+  });
+});
+
+test('a build without device flags is bound through CUDA visibility', () => {
+  const caps = { probed: true, flags: [] };
+  assert.deepEqual(ninferDeviceBinding([1], GPUS, caps), {
+    args: [],
+    env: [['CUDA_DEVICE_ORDER', 'PCI_BUS_ID'], ['CUDA_VISIBLE_DEVICES', '0']],
+  });
+  assert.deepEqual(ninferDeviceBinding([1, 2], GPUS, caps), {
+    args: [],
+    env: [['CUDA_DEVICE_ORDER', 'PCI_BUS_ID'], ['CUDA_VISIBLE_DEVICES', '0,1']],
+  });
+});
+
+test('automatic loading keeps no explicit device binding and a non-NVIDIA card is not launched', () => {
+  assert.deepEqual(ninferDeviceBinding([], GPUS, CAPS), { args: [], env: [] });
+  assert.deepEqual(ninferDeviceBinding([0], GPUS, CAPS), { args: [], env: [] });
+  // An explicitly selected list mixing an Intel card and an NVIDIA card is not collapsed onto the NVIDIA subset.
+  assert.deepEqual(ninferDeviceBinding([0, 1], GPUS, CAPS), { args: [], env: [] });
+});
+
+test('KV ring environment matches the effective launch settings', () => {
+  assert.deepEqual(ninferRingEnv(CAPS, true, 8192, 512), [
+    ['NINFER_HOST_PAGEABLE', '1'],
+    ['NINFER_KV_REUSE_HOSTBACKED', '1'],
+    ['NINFER_TERNARY_PTQ1_FAST', '1'],
+    ['NINFER_KV_WINDOW', '8192'],
+    ['NINFER_KV_RETRIEVE', '512'],
+    ['NINFER_KV_RING', '1'],
+  ]);
+  assert.deepEqual(ninferRingEnv(CAPS, false, 8192, null), [
+    ['NINFER_HOST_PAGEABLE', '1'],
+    ['NINFER_KV_REUSE_HOSTBACKED', '1'],
+    ['NINFER_TERNARY_PTQ1_FAST', '1'],
+  ]);
+  assert.deepEqual(ninferRingEnv({ ...CAPS, kvmem_ring: false }, true, 8192, 512), []);
+});
+
+test('the copied command carries environment assignments for batch and POSIX shells', () => {
+  const env = [['CUDA_DEVICE_ORDER', 'PCI_BUS_ID'], ['NINFER_KV_RING', '1']];
+  assert.equal(shellEnvPrefix(env, true), 'set "CUDA_DEVICE_ORDER=PCI_BUS_ID" && set "NINFER_KV_RING=1" && ');
+  assert.equal(shellEnvPrefix(env, false), 'CUDA_DEVICE_ORDER=PCI_BUS_ID NINFER_KV_RING=1 ');
+  assert.equal(shellEnvPrefix([], true), '');
+});
