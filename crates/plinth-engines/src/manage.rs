@@ -1010,13 +1010,12 @@ impl Management for HostManager {
                 }
                 launch.options.build = Some(build.clone());
             } else {
-                let pointer_exists = me.library.engines_dir(launch.engine).join("active.json").exists();
-                match crate::engine_build::selected_build(&me.library, launch.engine, None) {
-                    Some(build) => launch.options.build = Some(build.build),
-                    None if pointer_exists => {
+                match crate::engine_build::default_build_choice(&me.library, launch.engine) {
+                    crate::engine_build::DefaultBuildChoice::Pinned(build) => launch.options.build = Some(build),
+                    crate::engine_build::DefaultBuildChoice::MissingActive => {
                         return Err(ManageError::new(400, Code::NoBuild, format!("the active {} build named by active.json is not installed", launch.engine.label())).with("engine", launch.engine.as_str()));
                     }
-                    None => {}
+                    crate::engine_build::DefaultBuildChoice::Unpinned => {}
                 }
             }
             if let Some(p) = req.preset.as_deref() {
