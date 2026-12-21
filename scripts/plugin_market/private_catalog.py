@@ -36,7 +36,11 @@ def locked(root):
     with marker.open("r+b") as handle:
         if os.name == "nt":
             import msvcrt
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except PermissionError as error:
+                # The Windows CRT reports a contested nonblocking lock as EACCES.
+                raise BlockingIOError from error
         else:
             import fcntl
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -49,23 +53,35 @@ def checksum(catalog_id, path, data):
     return sha256(author.encode([catalog_id, identity(path)]) + data).digest()
 
 
-def save(path, catalog_id, events):
+def file_id(stream):
+    info = os.fstat(stream.fileno())
+    return info.st_dev, info.st_ino
+
+
+def save(path, catalog_id, events, *, created=None):
     data = author.encode(events)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
         stage = Path(out.name)
+        if created is not None:
+            created[stage] = file_id(out)
         out.write(checksum(catalog_id, stage, data) + data)
         out.flush()
         os.fsync(out.fileno())
     # Never publish a partial write. Unexpected leftovers block further access.
-    if events:
+    if created is None:
+        author.require(events, CONFLICT)
         os.replace(stage, path)
-    else:
-        # First publication must never replace an existing entry.
-        os.link(stage, path)
-        stage.unlink()
+        return
+    # A competing snapshot name must survive even inside the private stage.
+    author.require(identity(stage) == created[stage], CONFLICT)
+    os.link(stage, path)
+    created[path] = created[stage]
+    check_entries(created)
+    stage.unlink()
+    del created[stage]
 
 
-def restore(path, catalog_id, actor):
+def restore(path, catalog_id, actor, *, history=None):
     author.require(set(path.parent.iterdir()) == {path, path.parent / "owner"}, CONFLICT)
     identity(path)
     saved = path.read_bytes()
@@ -79,16 +95,98 @@ def restore(path, catalog_id, actor):
     market = Catalog(list(accounts.values()), catalog_id=catalog_id)
     for action, name, value, digest in events:
         if action == "submit":
-            market.submit(accounts[name], value.encode(), digest)
+            item = market.submit(accounts[name], value.encode(), digest)
+            if history is not None:
+                history[item.share] = dict(asdict(item), share=item.share, withdrawn=False)
         else:
             author.require(action == "withdraw" and digest is None, CONFLICT)
             market.withdraw(accounts[name], value)
+            if history is not None:
+                history[value]["withdrawn"] = True
     return market, accounts.get(actor), events
+
+
+def check_entries(created):
+    # A failed unlink can leave two names for the same snapshot.
+    for path, expected in created.items():
+        info = path.lstat()
+        author.require((info.st_dev, info.st_ino) == expected
+                       and info.st_nlink == list(created.values()).count(expected), CONFLICT)
+
+
+def discard_stage(stage, stage_id, created):
+    # Never sweep a directory or adopt a prior attempt.
+    while created:
+        author.require(identity(stage, directory=True) == stage_id
+                       and set(stage.iterdir()) == set(created), CONFLICT)
+        check_entries(created)
+        path = next(iter(created))
+        path.unlink()
+        del created[path]
+    author.require(identity(stage, directory=True) == stage_id, CONFLICT)
+    stage.rmdir()
+
+
+def initialize(root):
+    try:
+        binding.check_creation_access()
+    except author.Invalid as error:
+        raise author.Invalid("cannot create private catalog in this session") from error
+    author.require(not os.path.lexists(root), CONFLICT)
+    stage = root.with_name(".plinth-catalog-init-" + os.urandom(16).hex())
+    stage.mkdir(mode=0o700)
+    stage_id = identity(stage, directory=True)
+    created = {}
+    try:
+        owner = stage / "owner"
+        fd = os.open(owner, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "wb") as marker:
+            created[owner] = file_id(marker)
+            marker.write(os.urandom(32))
+        snapshot = stage / "catalog"
+        with locked(stage) as catalog_id:
+            save(snapshot, catalog_id, [], created=created)
+            _, _, events = restore(snapshot, catalog_id, None)
+            author.require(not events, CONFLICT)
+        # Release handles before a Windows rename. Only an exclusive directory
+        # rename may commit. Even an empty competing destination must survive.
+        author.require(identity(stage, directory=True) == stage_id
+                       and set(stage.iterdir()) == set(created)
+                       and all(identity(p) == key for p, key in created.items()), CONFLICT)
+        binding.publish(stage, root)
+    except Exception:
+        discard_stage(stage, stage_id, created)
+        raise
+    return {"catalog_id": catalog_id}
+
+
+def compare(history, catalog_id, profile, engine, digest, share):
+    """Describe either direction without guessing version order or issuing consent."""
+    author.require(author.text(digest, "[0-9a-fA-F]{64}"), "expected a SHA-256 digest")
+    author.require(share in history, "unknown target share")
+    current = binding.check(profile, digest.lower(), engine)
+    target = history[share]
+    # The binding records bytes, not where they were obtained. Even an exact
+    # match in this catalog cannot establish the original publisher.
+    match = next((item for item in history.values() if item["sha256"] == current["sha256"]), None)
+    if current["id"] != target["id"]:
+        change = "different-id"
+    elif current["sha256"] == target["sha256"]:
+        change = "same-package"
+    elif current["version"] == target["version"]:
+        change = "same-version-different-digest"
+    else:
+        change = "different-version"
+    return {"catalog_id": catalog_id, "change": change,
+            "current": dict(current, source="unknown", catalog_match=match),
+            "target": target, "author_authenticated": False,
+            "old_binding_retained": True}
 
 
 def main(args):
     usage = ("private_catalog.py DIR (init | submit AUTHOR SHA256 | withdraw AUTHOR SHARE | "
-             "search [QUERY] | fetch SHARE | preview ... | import ...)")
+             "search [QUERY] | fetch SHARE | compare PROFILE FILE SHA256 SHARE | "
+             "preview ... | import ...)")
     author.require(len(args) >= 2, usage)
     directory, action, *rest = args
     root = Path(directory)
@@ -96,13 +194,7 @@ def main(args):
     path = root / "catalog"
     if action == "init":
         author.require(not rest, usage)
-        root.mkdir(mode=0o700)
-        fd = os.open(root / "owner", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        with os.fdopen(fd, "wb") as marker:
-            marker.write(os.urandom(32))
-        with locked(root) as catalog_id:
-            save(path, catalog_id, [])
-        return {"catalog_id": catalog_id}
+        return initialize(root)
 
     change = action in ("submit", "withdraw")
     if change:
@@ -113,15 +205,20 @@ def main(args):
         binding.inspect_package(raw, digest)
     # Hold one lock from the fresh read through binding commit or catalog update.
     with locked(root) as catalog_id:
-        market, actor, events = restore(path, catalog_id, rest[0] if change else None)
+        history = {} if action == "compare" else None
+        market, actor, events = restore(path, catalog_id, rest[0] if change else None,
+                                        history=history)
         if action == "search" and len(rest) <= 1:
             return [dict(asdict(item), share=item.share) for item in market.search(*rest)]
         if action == "fetch" and len(rest) == 1:
             return market.fetch(rest[0])[1]
-        if action in ("preview", "import") and len(rest) >= 3:
+        if action in ("preview", "import", "compare") and len(rest) >= 3:
             for choice in rest[:2]:
                 author.require(not Path(choice).resolve().is_relative_to(root.resolve()),
                                "keep profiles and selected files outside the catalog")
+            if action == "compare":
+                author.require(len(rest) == 4, usage)
+                return compare(history, catalog_id, *rest)
             return link.main([action, *rest], market=market)
         if action == "submit":
             item = market.submit(actor, raw, digest)

@@ -79,6 +79,111 @@ class FirstLaunchTests(unittest.TestCase):
         self.assertRaises(author.Invalid, self.start, token)
         self.assertEqual(self.starts, [])
 
+    def test_equal_length_edit_at_handoff(self):
+        token = self.request()
+        snapshot = launch._snapshot
+        stamp = binding.stamp
+        # The binding records fstat. Windows path and handle ctime can differ.
+        with self.file.open("rb") as stream:
+            original = os.fstat(stream.fileno())
+
+        def coarse_stamp(info):
+            # Even unchanged metadata must not substitute for a content check.
+            return stamp(original if os.path.samestat(info, original) else info)
+
+        def edit(*args):
+            result = snapshot(*args)
+            old = self.file.stat()
+            self.file.write_bytes(b"edit")
+            os.utime(self.file, ns=(old.st_atime_ns, old.st_mtime_ns))
+            return result
+
+        with patch.object(launch, "_snapshot", edit), patch.object(binding, "stamp", coarse_stamp):
+            self.assertRaisesRegex(author.Invalid, "engine changed before handoff", self.start, token)
+        self.assertEqual(self.file.read_bytes(), b"edit")
+        self.assertEqual(self.starts, [])
+        self.assertRaises(author.Invalid, self.start, token)
+
+    @unittest.skipUnless(os.name == "posix", "replace an open file")
+    def test_identical_path_replacement_at_handoff(self):
+        token = self.request()
+        other = self.profile / "replacement"
+        other.write_bytes(self.file.read_bytes())
+        snapshot = launch._snapshot
+
+        def replace(*args):
+            result = snapshot(*args)
+            other.replace(self.file)
+            return result
+
+        with patch.object(launch, "_snapshot", replace):
+            self.assertRaises(author.Invalid, self.start, token)
+        self.assertEqual(self.starts, [])
+
+    def test_pinned_handoff_after_revocation_and_rebind(self):
+        def handoff(token):
+            with self.host.confirm(token, *self.args) as stream:
+                self.starts.append(stream)
+                self.assertTrue(binding._store_lock.locked())
+                self.assertFalse(stream.writable())
+                self.assertTrue(os.path.samestat(os.fstat(stream.fileno()), self.file.stat()))
+                self.assertEqual(stream.read(), b"data")
+
+        revoked = self.request()
+        binding.revoke(self.profile, DIGEST)
+        self.assertRaisesRegex(author.Invalid, "no active binding", handoff, revoked)
+        bind(self.profile, self.file)
+        stale = self.request()
+        binding.revoke(self.profile, DIGEST)
+        bind(self.profile, self.file)
+        self.assertRaises(author.Invalid, handoff, stale)
+        self.assertEqual(self.starts, [])
+        fresh = self.request()
+        handoff(fresh)
+        self.assertRaises(author.Invalid, handoff, fresh)
+        self.assertEqual(len(self.starts), 1)
+        self.assertTrue(self.starts[0].closed)
+
+    def test_failed_handoff_keeps_the_verified_stream_and_binding(self):
+        token = self.request()
+
+        def revoke():
+            return subprocess.run([sys.executable, "-IBS", str(HERE / "binding.py"),
+                                   "revoke", str(self.profile), DIGEST, "--confirm"],
+                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+
+        with patch.object(binding, "fingerprint", wraps=binding.fingerprint) as fingerprint:
+            with self.assertRaisesRegex(RuntimeError, "simulated failure"):
+                with self.host.confirm(token, *self.args) as stream:
+                    # Reopening the same inode would pass a file identity check.
+                    selection = fingerprint.call_args.args[0]
+                    self.assertIs(stream, selection[1])
+                    self.assertTrue(binding._store_lock.locked())
+                    blocked = revoke()
+                    self.assertEqual(blocked.returncode, 1)
+                    self.assertIn(b"check the local file and private profile", blocked.stderr)
+                    self.assertEqual(stream.read(), b"data")
+                    raise RuntimeError("simulated failure")
+        self.assertTrue(stream.closed)
+        self.assertFalse(binding._store_lock.locked())
+        self.assertRaisesRegex(author.Invalid, "confirm this start", self.start, token)
+        self.assertEqual(revoke().returncode, 0)
+
+    @unittest.skipUnless(os.name == "posix", "replace an open file")
+    def test_borrowed_file_survives_path_swap_and_closes_on_error(self):
+        token = self.request()
+        other = self.profile / "replacement"
+        other.write_bytes(b"edit")
+        with self.assertRaisesRegex(RuntimeError, "fake failure"):
+            with self.host.confirm(token, *self.args) as stream:
+                other.replace(self.file)
+                self.assertEqual(stream.read(), b"data")
+                self.assertEqual(self.file.read_bytes(), b"edit")
+                raise RuntimeError("fake failure")
+        self.assertTrue(stream.closed)
+        self.assertRaises(author.Invalid, self.start, token)
+        binding.revoke(self.profile, DIGEST)
+
     def test_other_valid_digest_profile_or_instance(self):
         raw = RAW + b" "
         bind(self.profile, self.file, raw)

@@ -1,0 +1,74 @@
+name: Engine package tests
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'tools/engine-package/**'
+      - '.github/workflows/engine-package.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: engine-package-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: python3
+          - os: windows-latest
+            python: python
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Run engine package tests with the runner's Python
+        run: ${{ matrix.python }} -IBS tools/engine-package/ci.py
+      - name: Check the verified file handoff with the runner's Rust compiler
+        if: runner.os == 'Linux'
+        timeout-minutes: 3
+        env:
+          RUSTUP_AUTO_INSTALL: '0'
+        run: python3 -IBS tools/engine-package/verified_stream.py -v VerifiedStream
+      - name: Check all five Windows handoffs with the runner's Rust compiler
+        if: runner.os == 'Windows'
+        timeout-minutes: 3
+        env:
+          RUSTUP_AUTO_INSTALL: '0'
+        working-directory: tools/engine-package
+        shell: python -IBS {0}
+        run: |
+          import os
+          import sys
+          import unittest
+
+          sys.path.insert(0, os.getcwd())
+          from verified_stream import VerifiedStream
+
+          required = {
+              "test_changed_definition_runner_or_generation_never_reaches_peer",
+              "test_failure_releases_locks_and_consumes_confirmation",
+              "test_swap_after_check_keeps_the_borrowed_object",
+              "test_timeout_reaps_peer_and_consumes_confirmation",
+              "test_unchanged_file_uses_the_same_open_description",
+          }
+          passed = []
+
+          class HandoffResult(unittest.TextTestResult):
+              def addSuccess(self, test):
+                  super().addSuccess(test)
+                  passed.append(test.id())
+
+          suite = unittest.TestSuite(VerifiedStream(name) for name in sorted(required))
+          result = unittest.TextTestRunner(verbosity=2, resultclass=HandoffResult).run(suite)
+          expected = sorted("verified_stream.VerifiedStream." + name for name in required)
+          if not result.wasSuccessful() or result.testsRun != 5 or sorted(passed) != expected:
+              raise SystemExit(f"Expected one pass per Windows handoff, got {passed}")
