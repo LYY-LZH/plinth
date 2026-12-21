@@ -39,6 +39,59 @@ profile = {"build": "/opt/demo", "model": "/data/model.gguf", "port": 9300,
 print(author("preview", {"package": package, "profile": profile}))
 ```
 
+## Local Pi entry: adapt the template and preview or cancel
+
+`pi_author.py` is the local JSON entry for a caller such as Pi. It starts from
+the fixed Firefly template, applies only public overrides (`id`, `version`,
+`name`, `executable`, `args`, `formats`), and reuses the existing author and
+binding preview functions. It never imports, binds, launches, uploads or
+persists an authorization. Every success response carries
+`"writes_nothing":true`, `"authorized":false` and `"executed":false`.
+
+Run `python3 -IBS tools/engine-package/pi_author.py ACTION` from the repository
+root with Python 3.9 or newer; stdout is one JSON object and invalid input
+exits 2 on stderr. `describe` takes an optional `overrides` object (empty
+input describes the unchanged template) and returns the validated `package`
+and its PEC `description`. That description is the same value printed by
+`author.py pec` and the form accepted by `plinth engine preview --stdin FORMAT
+--json`. The tool never opens any build, model or executable path while
+describing.
+
+```sh
+printf '%s' '{"overrides":{"id":"demo-engine","version":"1.0.0","name":"Demo Engine","executable":"bin/demo","args":["-m","{model}","--port","{port}"],"formats":["gguf"]}}' |
+python3 -IBS tools/engine-package/pi_author.py describe
+```
+
+`preview` takes the same optional `overrides`, a local author `profile` (the
+same fields as `author.py preview`), and optionally both `private_profile` and
+`selected_file` for the existing local binding preview. It returns the private
+local preview and, when both paths are supplied, the exact plan from
+`binding.py preview`, without writing a profile or binding and without
+creating a store. Keep `describe` output public and keep `preview` output and
+local paths private.
+
+When both paths are supplied, the existing `binding.plan` read boundary is:
+`private_profile` is resolved strictly as an existing directory (it is not
+created or opened as a database), and `selected_file` must be an absolute
+regular file outside the `.plinth-engine-bindings-v1` store, without a
+symbolic link or reparse point. `binding.plan` opens only that selected file
+read-only, checks its identity before and after hashing the whole file, and
+returns the local path and digest in the private plan. It never follows paths
+from the package, opens SQLite, or writes a store, journal, binding or
+consent. `describe` never opens or executes any path from JSON.
+
+```sh
+printf '%s' '{"overrides":{"id":"demo-engine","executable":"bin/demo","args":["-m","{model}","--port","{port}"],"formats":["gguf"]},"profile":{"build":"/opt/demo","model":"/data/model.gguf","port":9300,"format":"gguf"},"private_profile":"/tmp/private profile","selected_file":"/data/selected-build"}' |
+python3 -IBS tools/engine-package/pi_author.py preview
+```
+
+`cancel` takes no input, does not read standard input, and is the explicit
+cancel path: `python3 -IBS tools/engine-package/pi_author.py cancel` returns
+`{"action":"cancel","cancelled":true,"writes_nothing":true,"authorized":false,"executed":false}`
+and touches nothing. Starting an import or launch remains a separate explicit
+user decision outside this entry. Run `python3 -IBS test_pi_author.py -v` for
+the isolated fixture tests.
+
 ## Wire format and PEC
 
 `firefly.json` is a complete v1 package. Its six fields are required.
