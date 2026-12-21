@@ -98,10 +98,10 @@ export const api = {
   mtpUpgrade: (path, mode, confirmed) => call('mtp_upgrade', { path, mode, confirmed }),
   mtpCancel: (task_id) => call('mtp_cancel', { task_id }),
   mtpNotNow: (digest, hide = true) => call('mtp_not_now', { digest, hide }),
-  start: (repo, file, engine, preset, profile, revision, library_id = null) => call('instance_start', { repo, file, engine, preset: preset ?? null, profile: profile ?? null, revision, ...(library_id ? { library_id } : {}) }),
+  start: (repo, file, engine, preset, profile, revision, library_id = null, build = null) => call('instance_start', { repo, file, engine, preset: preset ?? null, profile: profile ?? null, revision, ...(library_id ? { library_id } : {}), ...(build ? { build } : {}) }),
   // Switch while a model runs (issue #163): the backend stops the engine, loads the chosen file and answers with the
   // start's own coded error; progress arrives as instance://state events.
-  switchTo: (repo, file, engine, preset, profile, revision, library_id = null) => call('instance_switch', { repo, file, engine, preset: preset ?? null, profile: profile ?? null, revision, ...(library_id ? { library_id } : {}) }),
+  switchTo: (repo, file, engine, preset, profile, revision, library_id = null, build = null) => call('instance_switch', { repo, file, engine, preset: preset ?? null, profile: profile ?? null, revision, ...(library_id ? { library_id } : {}), ...(build ? { build } : {}) }),
   stop: () => call('instance_stop'),
   retryStop: (retry) => call('instance_retry_stop', retry),
   status: () => call('instance_status'),

@@ -1570,7 +1570,8 @@ export const actions = {
     const busy = otherLive();
     if (busy) { T.err = t('params.start_over_other', { model: otherName(busy), port: Number(busy.port) || 0 }); bad(b); return render(); }
     if (!(await save())) { bad(b); return render(); }
-    try { await api.start(T.repo, T.file, T.engine, null, null, rowFor(T.id)?.revision, T.id); go('workspace'); } catch (e) { T.err = e.message; bad(b, e.message); render(); }
+    const selectedBuild = T.selectedBuild || buildQueryValue(S.current?.build) || null;
+    try { await api.start(T.repo, T.file, T.engine, null, null, rowFor(T.id)?.revision, T.id, selectedBuild); go('workspace'); } catch (e) { T.err = e.message; bad(b, e.message); render(); }
   },
   async 'params-save-profile'(b) {
     commitNumbers(); stopRefresh();

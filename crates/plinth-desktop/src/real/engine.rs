@@ -618,6 +618,12 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
     let model_id = launch_model_id(&root, &path, revision, library_id);
     let eng_label = q4.map(qeng::label).unwrap_or("llama.cpp");
     let eng_id = q4.map(|i| i.as_str()).unwrap_or("llama_cpp");
+    if let Some(want) = build {
+        let check_lib = EngLibrary::new(&root);
+        if plinth_engines::engine_build::selected_build(&check_lib, q4.unwrap_or(EngineId::LlamaCpp), Some(want)).is_none() {
+            return Err(fail(ui(Code::NoBuild, &[("engine", json!(eng_label))], &[])));
+        }
+    }
     let show_starting = || set_instance(app, handle, |i| {
         *i = Instance { state: "starting", repo: repo.into(), revision: super::library::loaded_revision(&root, &path), library_id: model_id.clone(), name: name.clone(), file: file.into(), engine: eng_id.into(), message: Some(Coded::new(Code::InstPreparing)), ..Instance::stopped() };
     });
@@ -1640,6 +1646,22 @@ pub async fn switch_instance(
     revision: Option<&str>,
     library_id: Option<&str>,
 ) -> Result<(), UiErr> {
+    switch_instance_with_build(app, handle, repo, file, engine, preset, profile, revision, library_id, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn switch_instance_with_build(
+    app: &Arc<App>,
+    handle: &AppHandle,
+    repo: &str,
+    file: &str,
+    engine: &str,
+    preset: Value,
+    profile: Option<String>,
+    revision: Option<&str>,
+    library_id: Option<&str>,
+    build: Option<&plinth_engines::types::BuildRef>,
+) -> Result<(), UiErr> {
     let busy = |name: &str| UiErr::of(errors::coded(Code::AlreadyLoading, &[("model", json!(name))]));
     let _gate = match app.switch_gate.try_lock() {
         Ok(g) => g,
@@ -1656,11 +1678,11 @@ pub async fn switch_instance(
         Err(_) => return Err(busy(&name)),
         Ok(SwitchAction::StopThenStart) => {
             app.log(handle, "info", "engines", format!("Checking {repo} ({file}) before switching from {name}"));
-            return start_resolved_locked(app, handle, repo, file, engine, preset, profile, None, revision, library_id, true, None, None).await;
+            return start_resolved_locked(app, handle, repo, file, engine, preset, profile, None, revision, library_id, true, None, build).await;
         }
         Ok(SwitchAction::Start) => {}
     }
-    start_resolved_locked(app, handle, repo, file, engine, preset, profile, None, revision, library_id, false, None, None).await
+    start_resolved_locked(app, handle, repo, file, engine, preset, profile, None, revision, library_id, false, None, build).await
 }
 
 /// Quit: stop the engine and close the gateway before the process goes.

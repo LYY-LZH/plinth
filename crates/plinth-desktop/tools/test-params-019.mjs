@@ -69,7 +69,7 @@ globalThis.location = { hash: '#/models/downloaded' };
 const REPO = 'Qwen/Qwen3-8B-GGUF';
 const REV = 'main';
 // One file per scenario: the screen loads a model's file once and keeps it, so every test opens a model it alone uses.
-const FILES = ['Qwen3-8B-Q2_K.gguf', 'Qwen3-8B-Q3_K_S.gguf', 'Qwen3-8B-Q4_K_M.gguf', 'Qwen3-8B-Q5_K_M.gguf', 'Qwen3-8B-Q6_K.gguf', 'Qwen3-8B-Q8_0.gguf', 'Qwen3-8B-IQ4_XS.gguf', 'Qwen3-8B-Q4_0.gguf', 'Qwen3-8B-Q5_0.gguf'];
+const FILES = ['Qwen3-8B-Q2_K.gguf', 'Qwen3-8B-Q3_K_S.gguf', 'Qwen3-8B-Q4_K_M.gguf', 'Qwen3-8B-Q5_K_M.gguf', 'Qwen3-8B-Q6_K.gguf', 'Qwen3-8B-Q8_0.gguf', 'Qwen3-8B-IQ4_XS.gguf', 'Qwen3-8B-Q4_0.gguf', 'Qwen3-8B-Q5_0.gguf', 'Qwen3-8B-Build-A.gguf', 'Qwen3-8B-Build-B.gguf'];
 const ID = (f) => `${REPO}/${REV}/${f}`;
 const launchPath = (f) => `C:\\Users\\pc\\AppData\\Roaming\\Plinth\\params\\Qwen\\Qwen3-8B-GGUF\\main\\${f}.launch.json`;
 
@@ -802,6 +802,24 @@ test('keep mine acknowledges only the latest disk version that was shown', async
   conflictWith = null;
   await params.actions['params-force-save'](btn());
   assert.deepEqual(writes[0].expected, second.fingerprint);
+});
+
+test('Save and start forwards an explicit build selection into the direct desktop start', async () => {
+  const f = FILES[9];
+  await open(f, { disk: launchFile(ID(f)), current: { repo: REPO, file: f, engine: 'llama_cpp', revision: REV, build: '120a-cuda13' } });
+  await params.actions['params-save-start'](btn());
+  const start = calls.find(([cmd]) => cmd === 'instance_start');
+  assert.ok(start, 'Save and start requested instance_start');
+  assert.equal(start[1].build, '120a-cuda13', 'the previewed explicit build is the one the direct start names');
+});
+
+test('Save and start without an explicit build keeps the original start request', async () => {
+  const f = FILES[10];
+  await open(f, { disk: launchFile(ID(f)), current: { repo: REPO, file: f, engine: 'llama_cpp', revision: REV } });
+  await params.actions['params-save-start'](btn());
+  const start = calls.find(([cmd]) => cmd === 'instance_start');
+  assert.ok(start, 'Save and start requested instance_start');
+  assert.equal(Object.hasOwn(start[1], 'build'), false, 'no explicit choice leaves the active build default and no build field');
 });
 
 test('a non-reserved raw option may still win over its matching control', async () => {
