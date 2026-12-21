@@ -66,6 +66,7 @@ const bridge = async (cmd, args) => {
   }
   if (cmd === 'settings_set') return { ...req.patch };
   if (cmd === 'hub_search') return [card];
+  if (cmd === 'engine_list') return S.engines;
   return {};
 };
 globalThis.window = {
@@ -114,6 +115,8 @@ function reset(engine = 'polystrata') {
   S.current = { repo, file: 'm.gguf', engine };
   S.settings = { library_root: 'D:\\Plinth' };
   S.library = [];
+  S.engines = [];
+  S.enginesRev = 0;
   S.instance = { state: 'stopped' };
   S.hw = { volumes: [] };
   S.downloads.clear(); S.history = null;
@@ -602,6 +605,104 @@ test('Prepare uses the existing builds list: active default, explicit non-active
   await prepare.ensurePlan();
   assert.match(prepareEl.innerHTML, /Selected build gone-cuda13 is not installed/, 'a missing saved build is shown explicitly');
   assert.equal(planCalls.at(-1).build, 'gone-cuda13', 'a missing explicit build is still sent as the choice');
+});
+
+test('an engine import refreshes a cached missing-build Prepare plan', async () => {
+  reset('ninfer');
+  planDelay = 0;
+  const missing = (req) => ({
+    ...planFor(req),
+    native_download: {
+      start_problems: [{ code: 'qeng_ninfer_missing', params: { engine: 'NInfer' } }],
+      start_confirm: { required: false },
+    },
+    engine_install: { needed: true, label: 'NInfer', size_mb: 0, download_available: false, launch_ready: false, preparable: false },
+  });
+  planMode = missing;
+  const off = store.subscribe((what) => prepare.update(what));
+  try {
+    await prepare.render();
+    assert.match(prepareEl.innerHTML, /NInfer has no usable build yet/, 'the missing-build refusal is shown');
+    assert.match(prepareEl.innerHTML, /id="btn-run"[^>]*aria-disabled="true"/, 'Start is blocked before the import');
+    assert.equal(planCalls.length, 1);
+    S.engines = [{ id: 'ninfer', name: 'NInfer', installed: true, builds: [{ version: '120a', backend: 'cuda13', value: '120a-cuda13' }] }];
+    planMode = (req) => ({ ...planFor(req), selected_build: { engine: 'ninfer', version: '120a', backend: 'cuda13' } });
+    await store.refresh(['engines']);
+    await sleep(30);
+    assert.equal(planCalls.length, 2, 'the settled plan is refreshed after the import');
+    assert.doesNotMatch(prepareEl.innerHTML, /NInfer has no usable build yet/, 'the old refusal is gone');
+    assert.match(prepareEl.innerHTML, /id="btn-run"[^>]*data-mode="prepare_and_start"/, 'Prepare and Start is offered again');
+    assert.ok(prepare.currentPlan(), 'the fresh plan is settled');
+  } finally {
+    off();
+  }
+});
+
+test('an engine import refreshes a cached Prepare planning error', async () => {
+  reset('ninfer');
+  planDelay = 0;
+  planMode = 'needs';
+  const off = store.subscribe((what) => prepare.update(what));
+  try {
+    await prepare.render();
+    assert.match(prepareEl.innerHTML, /needs the model files/, 'the planning error is shown');
+    assert.equal(prepare.currentPlan(), null);
+    assert.equal(planCalls.length, 1);
+    S.engines = [{ id: 'ninfer', name: 'NInfer', installed: true, builds: [{ version: '120a', backend: 'cuda13', value: '120a-cuda13' }] }];
+    planMode = (req) => planFor(req);
+    await store.refresh(['engines']);
+    await sleep(30);
+    assert.equal(planCalls.length, 2, 'the cached error does not suppress the fresh plan');
+    assert.doesNotMatch(prepareEl.innerHTML, /needs the model files/, 'the old error is gone');
+    assert.match(prepareEl.innerHTML, /Ready to start/, 'the fresh plan is drawn');
+    assert.ok(prepare.currentPlan());
+  } finally {
+    off();
+  }
+});
+
+test('a plan answer from before an engine import cannot overwrite the refreshed plan', async () => {
+  reset('ninfer');
+  planDelay = 0;
+  let release;
+  let asked = 0;
+  planMode = (req) => {
+    asked += 1;
+    if (asked === 1) {
+      return new Promise((resolve) => {
+        release = () => resolve({
+          ...planFor(req),
+          native_download: {
+            start_problems: [{ code: 'qeng_ninfer_missing', params: { engine: 'NInfer' } }],
+            start_confirm: { required: false },
+          },
+          engine_install: { needed: true, label: 'NInfer', size_mb: 0, download_available: false, launch_ready: false, preparable: false },
+        });
+      });
+    }
+    return planFor(req);
+  };
+  const off = store.subscribe((what) => prepare.update(what));
+  try {
+    const firstRender = prepare.render();
+    await sleep(0);
+    assert.equal(planCalls.length, 1, 'the pre-import request is in flight');
+    S.engines = [{ id: 'ninfer', name: 'NInfer', installed: true, builds: [{ version: '120a', backend: 'cuda13', value: '120a-cuda13' }] }];
+    await store.refresh(['engines']);
+    await sleep(30);
+    assert.equal(planCalls.length, 2, 'the import refreshes the plan instead of reusing the old flight');
+    assert.ok(prepare.currentPlan(), 'the fresh plan is settled');
+    assert.doesNotMatch(prepareEl.innerHTML, /NInfer has no usable build yet/);
+    release();
+    await firstRender.catch(() => {});
+    await sleep(10);
+    assert.equal(planCalls.length, 2, 'the late answer starts no extra request');
+    assert.ok(prepare.currentPlan(), 'the late answer does not clear the fresh plan');
+    assert.match(prepareEl.innerHTML, /id="btn-run"[^>]*data-mode="prepare_and_start"/);
+    assert.doesNotMatch(prepareEl.innerHTML, /NInfer has no usable build yet/, 'the stale refusal is discarded');
+  } finally {
+    off();
+  }
 });
 
 // Kept last: the location choice is page state that no reset of this file clears, so the test puts it back.

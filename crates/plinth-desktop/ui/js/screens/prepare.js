@@ -356,11 +356,18 @@ export function volumeOptions(sel) {
   }).join('');
 }
 
-export const planKeyOf = (cur, root = P.root || S.settings?.library_root) => (cur ? `${cur.repo}|${cur.file}|${cur.revision}|${cur.library_id || ''}|${cur.engine}|${buildKeyOf(cur.build)}|${cur.source || ''}|${cur.smart_source_commit || ''}|${root}|${S.settings?.mock_fail}|${S.library.length}` : '');
-
 /** The installed builds the engine list already carries for an engine, newest/active order as the backend reported them. */
 const buildsOf = (engine) => ((S.engines || []).find((e) => e.id === engine)?.builds || []);
 const buildValueOf = (b) => typeof b === 'string' ? b : (b?.version != null && b?.backend != null ? `${b.version}-${b.backend}` : '');
+
+/** What the engine list says about installed builds and the active/default one; a plan depends on it as much as on the selection. */
+const engineInventoryKey = () => (S.engines || []).map((e) => [
+  e?.id || '', e?.installed ? 1 : 0, e?.build || '', ...(e?.builds || []).map(buildValueOf),
+].join('~')).join(';');
+const enginePlanKey = () => `${S.enginesRev ?? 0}:${engineInventoryKey()}`;
+let knownEngines = '';
+
+export const planKeyOf = (cur, root = P.root || S.settings?.library_root) => (cur ? `${cur.repo}|${cur.file}|${cur.revision}|${cur.library_id || ''}|${cur.engine}|${buildKeyOf(cur.build)}|${cur.source || ''}|${cur.smart_source_commit || ''}|${root}|${S.settings?.mock_fail}|${S.library.length}|${enginePlanKey()}` : '');
 
 function buildField(engine, cur, busy) {
   // The selector uses the existing engine_list builds; llama.cpp's release-record path has no build selection here.
@@ -385,6 +392,7 @@ export async function ensurePlan(force = false) {
   const cur = S.current;
   if (!cur) { invalidatePlan(); return null; }
   const root = P.root || S.settings?.library_root;
+  knownEngines = enginePlanKey();
   const key = planKeyOf(cur, root);
   if (!force && key === P.key) return P.plan;
   if (!force && P.err && key === P.errKey) return null;
@@ -399,12 +407,16 @@ export async function ensurePlan(force = false) {
   const promise = (async () => {
     let plan, error;
     try { plan = await api.plan(cur.repo, cur.file, cur.engine, root, cur.revision, cur.source, cur.smart_source_commit, cur.library_id || null, cur.build || null); } catch (e) { error = e; }
-    // A newer request (another engine, another location) has taken over: its answer is the page's, ours is dropped.
-    if (token !== P.token) {
-      if (planKeyOf(S.current) === key) return P.plan;
+    // A newer request (another engine, another location, a changed engine inventory) has taken over, or the
+    // selection changed while this request was away: its answer is the page's, ours is dropped without
+    // touching the current plan or error cache.
+    const currentKey = planKeyOf(S.current, root);
+    if (token !== P.token || currentKey !== key) {
+      if (P.flight?.token === token) { P.flight = null; P.loading = false; }
+      if (currentKey === key) return P.plan;
       // The caller asked about a choice the page has moved away from: hand it the current plan instead
       // of the stale answer it no longer needs.
-      return P.flight && P.flight.key === planKeyOf(S.current) ? P.flight.promise : P.plan;
+      return P.flight && P.flight.key === currentKey ? P.flight.promise : P.plan;
     }
     if (P.flight?.token === token) P.flight = null;
     if (error) {
@@ -628,8 +640,18 @@ export function update(what) {
   }
   // The library arrived after this page was drawn (issue #137): a selection whose row was not known yet is known now, and
   // the plan key carries the library's size, so the page (and its plan) is made again. `partials` is the leftover
-  // `.part.json` list the backend answered with (issue #130).
-  else if (what === 'current' || what === 'refresh' || what === 'library' || what === 'partials' || what === 'instance' || what === 'engine-discovery' || what === 'engines' || what === 'engine') render();
+  // `.part.json` list the backend answered with (issue #130). An engine import/refresh changes installed builds:
+  // drop the settled plan, errors and any flight before redrawing so a late pre-import answer cannot land either.
+  else if (what === 'current' || what === 'refresh' || what === 'library' || what === 'partials' || what === 'instance' || what === 'engine-discovery' || what === 'engines' || what === 'engine') {
+    if (what === 'engines' || what === 'engine' || what === 'engine-discovery' || what === 'refresh') {
+      const enginesNow = enginePlanKey();
+      if (enginesNow !== knownEngines) {
+        knownEngines = enginesNow;
+        invalidatePlan();
+      }
+    }
+    render();
+  }
 }
 
 let submitting = false;

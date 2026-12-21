@@ -7,7 +7,7 @@ import { toast } from './util.js';
 
 export const S = {
   hw: null, settings: null, instance: { state: 'stopped' }, launchSpec: null, gateway: null,
-  library: [], libraryIndexing: true, libraryError: null, engines: [], logs: [], cards: new Map(),
+  library: [], libraryIndexing: true, libraryError: null, engines: [], enginesRev: 0, logs: [], cards: new Map(),
   engineScan: { folders: [], env: [] }, // the engine folders the person added, and the builds found in them
   downloads: new Map(), history: null, ambiguousTasks: [],
   current: null,          // { repo, file, engine, revision? }
@@ -125,7 +125,7 @@ export async function refresh(parts = ['instance', 'gateway', 'library', 'engine
     instance: async () => { const r = await api.status(); S.instance = r.instance; S.launchSpec = r.launch_spec; },
     gateway: async () => { S.gateway = await api.gateway(); },
     library: () => readLibrary(),
-    engines: async () => { S.engines = await api.engines(); },
+    engines: async () => { S.enginesRev = (S.enginesRev || 0) + 1; S.engines = await api.engines(); },
     engine_scan: async () => { S.engineScan = await api.engineScanList(); },
     settings: async () => {
         S.settings = await api.settings();
