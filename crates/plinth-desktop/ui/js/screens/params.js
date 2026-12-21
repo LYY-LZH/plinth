@@ -31,6 +31,8 @@ const T = {
 // A `.strata` pack is the Strata *native* route, which reads fewer options than the GGUF route: its catalog and its
 // accepted tuning fields are the native ones (`GET /params/catalog?native=true`).
 const nativeStrata = () => T.engine === 'strata' && /\.strata$/i.test(T.file || '');
+// The copied NInfer command is disabled on Windows (where copies use PowerShell), while the preview stays readable.
+const copyCommandDisabled = () => T.engine === 'ninfer' && onWindows();
 const PACK_ENGINE = { strata: 'strata', basalt: 'basalt', ninfer: 'ninfer' };
 const packEngineOf = (file) => PACK_ENGINE[/\.(strata|basalt|ninfer)$/i.exec(String(file || ''))?.[1]?.toLowerCase()] || '';
 const onWindows = () => /windows/i.test(String(S.hw?.os || (typeof navigator !== 'undefined' ? navigator.platform : '') || ''));
@@ -1356,10 +1358,10 @@ export async function render() {
         <p class="t-meta">${t('params.file_note')}</p>
       </section>
       <section class="card" aria-labelledby="h-cmd">
-        <header><h2 class="t-card" id="h-cmd">${t('tuning.launch_command')}</h2><button class="btn btn-pebble sm" data-action="params-copy">${ico('copy', true)}<span>${t('common.copy')}</span></button></header>
+        <header><h2 class="t-card" id="h-cmd">${t('tuning.launch_command')}</h2>${copyCommandDisabled() ? '' : `<button class="btn btn-pebble sm" data-action="params-copy">${ico('copy', true)}<span>${t('common.copy')}</span></button>`}</header>
         <pre class="code" tabindex="0" aria-label="${ta('tuning.launch_command')}">${esc(argv())}</pre>
         <p class="t-meta pin-end">${t('params.command_note')}</p>
-        ${T.engine === 'ninfer' && onWindows() ? `<p class="t-meta" id="params-cmd-shell">${t('params.ninfer_command_shell')}</p>` : ''}
+        ${copyCommandDisabled() ? `<p class="t-meta" id="params-cmd-shell">${t('params.ninfer_command_shell')}</p>` : ''}
         ${T.engine === 'polystrata' ? `<p class="t-meta" id="params-cards-note">${t('params.polystrata_cards_note')}</p>` : ''}
         ${visionConfig()}
         ${fv ? `<p class="t-meta" id="est-engine">${ico(fv.confirmed ? 'success' : 'warning', true)}${th('tuning.engines_own_verdict', { text: fv.text })}${fv.estimated ? t('common.estimate') : ''}</p>${rawDetails('est-raw', fv.raw)}` : ''}
@@ -1713,7 +1715,7 @@ export const actions = {
   },
   'params-raw-drop'(b) { commitNumbers(); stopRefresh(); dropRaw(b.dataset.k); T.err = ''; showExtraErr(''); render(); },
   'params-raw-use'(b) { commitNumbers(); stopRefresh(); useRaw(b.dataset.k); T.err = ''; showExtraErr(''); render(); },
-  'params-copy'(b) { if (commitNumbers().changed) refresh(); copyButton(b, argv()); },
+  'params-copy'(b) { if (copyCommandDisabled()) return; if (commitNumbers().changed) refresh(); copyButton(b, argv()); },
 };
 
 /* ---------- input and change ---------- */

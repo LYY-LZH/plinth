@@ -2428,7 +2428,7 @@
   "params.changes_not_saved": "修改尚未保存",
   "params.conflict_bar": "启动文件在 Plinth 之外被修改，选好版本之前不能保存。",
   "params.command_note": "这是按这些值生成的命令；实际启动还会补上探测到的显卡编号和模型自带的附属文件，你加的额外参数在最后",
-  "params.ninfer_command_shell": "Windows 上的复制命令使用 PowerShell 语法，请在 PowerShell 中运行（不是 cmd.exe）。",
+  "params.ninfer_command_shell": "Windows 上暂时停用了 NInfer 命令的复制；上方命令预览仍为只读，可继续查看或手动选择",
   "params.polystrata_cards_note": "PolyStrata 没有 `--device` 参数：启动时用 `CUDA_VISIBLE_DEVICES`（AMD 构建用 `HIP_VISIBLE_DEVICES`）绑定你选的显卡，引擎再把它看到的显卡用于分配模型；该构建支持时使用 `--layer-split auto`。",
   "params.context": "上下文长度",
   "params.context_why": "一段对话最长可以有多少 token，上限由模型和显存决定。",

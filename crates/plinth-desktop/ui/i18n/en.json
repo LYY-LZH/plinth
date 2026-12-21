@@ -2428,7 +2428,7 @@
   "params.changes_not_saved": "Changes are not saved yet",
   "params.conflict_bar": "The launch file changed outside Plinth. Saving is blocked until you choose a version.",
   "params.command_note": "This is the command these values build. A start adds the graphics-card numbers it probed and the model's own side files; your extra arguments are at the end.",
-  "params.ninfer_command_shell": "On Windows this copied command uses PowerShell syntax: run it in PowerShell, not cmd.exe.",
+  "params.ninfer_command_shell": "Copying the NInfer command is disabled on Windows for now. The command preview above is read-only and remains available to read or select.",
   "params.polystrata_cards_note": "PolyStrata takes no `--device` argument: a start binds the cards you choose with `CUDA_VISIBLE_DEVICES` (or `HIP_VISIBLE_DEVICES` on an AMD build), and the engine spreads the model over the cards it sees - `--layer-split auto` where this build documents it.",
   "params.context": "Context length",
   "params.context_why": "How long a conversation can be, in tokens. The model and the memory decide the ceiling.",

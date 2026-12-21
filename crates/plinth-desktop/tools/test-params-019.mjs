@@ -18,6 +18,12 @@ const EN = JSON.parse(readFileSync(path.join(i18nDir, 'en.json'), 'utf8'));
 const ZH = JSON.parse(readFileSync(path.join(i18nDir, 'zh-CN.json'), 'utf8'));
 
 globalThis.window = globalThis;
+const clipboardWrites = [];
+const clipboardFallbacks = [];
+Object.defineProperty(globalThis, 'navigator', {
+  value: { platform: 'Win32', clipboard: { writeText: async (text) => { clipboardWrites.push(String(text)); } } },
+  configurable: true,
+});
 globalThis.matchMedia = () => ({ matches: true });
 globalThis.addEventListener = () => {};
 globalThis.requestAnimationFrame = (fn) => { fn(0); return 1; };
@@ -61,6 +67,7 @@ globalThis.document = {
   querySelector: (s) => (s.startsWith('[data-view=') ? viewEl : s === '#toasts' ? toasts : s === '#params-prof-name' ? profName : s === '#dlg-confirm' ? dialog : s.startsWith('#dc-') ? fakeEl() : null),
   querySelectorAll: () => [],
   createElement: () => fakeEl(),
+  execCommand: (cmd) => { clipboardFallbacks.push(String(cmd)); return true; },
   body: fakeEl(),
   getElementById: () => null,
 };
@@ -69,7 +76,7 @@ globalThis.location = { hash: '#/models/downloaded' };
 const REPO = 'Qwen/Qwen3-8B-GGUF';
 const REV = 'main';
 // One file per scenario: the screen loads a model's file once and keeps it, so every test opens a model it alone uses.
-const FILES = ['Qwen3-8B-Q2_K.gguf', 'Qwen3-8B-Q3_K_S.gguf', 'Qwen3-8B-Q4_K_M.gguf', 'Qwen3-8B-Q5_K_M.gguf', 'Qwen3-8B-Q6_K.gguf', 'Qwen3-8B-Q8_0.gguf', 'Qwen3-8B-IQ4_XS.gguf', 'Qwen3-8B-Q4_0.gguf', 'Qwen3-8B-Q5_0.gguf', 'Qwen3-8B-Build-A.gguf', 'Qwen3-8B-Build-B.gguf', 'Qwen3-8B-Build-C.gguf', 'Qwen3-8B-Build-D.gguf', 'Qwen3-8B-Build-E.gguf', 'Qwen3-8B-Build-F.gguf', 'Qwen3-8B-Build-G.gguf'];
+const FILES = ['Qwen3-8B-Q2_K.gguf', 'Qwen3-8B-Q3_K_S.gguf', 'Qwen3-8B-Q4_K_M.gguf', 'Qwen3-8B-Q5_K_M.gguf', 'Qwen3-8B-Q6_K.gguf', 'Qwen3-8B-Q8_0.gguf', 'Qwen3-8B-IQ4_XS.gguf', 'Qwen3-8B-Q4_0.gguf', 'Qwen3-8B-Q5_0.gguf', 'Qwen3-8B-Build-A.gguf', 'Qwen3-8B-Build-B.gguf', 'Qwen3-8B-Build-C.gguf', 'Qwen3-8B-Build-D.gguf', 'Qwen3-8B-Build-E.gguf', 'Qwen3-8B-Build-F.gguf', 'Qwen3-8B-Build-G.gguf', 'Qwen3-8B-Build-H.gguf', 'Qwen3-8B-Build-I.gguf'];
 const ID = (f) => `${REPO}/${REV}/${f}`;
 const launchPath = (f) => `C:\\Users\\pc\\AppData\\Roaming\\Plinth\\params\\Qwen\\Qwen3-8B-GGUF\\main\\${f}.launch.json`;
 
@@ -966,6 +973,52 @@ test('changing the selected engine drops an inherited build while same-engine bu
     S.settings = previous.settings;
     S.current = previous.current;
     S.run = previous.run;
+  }
+});
+
+test('the Windows NInfer command copy is disabled while its read-only preview stays readable', async () => {
+  const f = FILES[16], f2 = FILES[17];
+  const previousHw = S.hw;
+  clipboardWrites.length = 0;
+  clipboardFallbacks.length = 0;
+  try {
+    S.hw = { os: 'windows' };
+    await open(f, { disk: launchFile(ID(f), { engine: 'ninfer' }), current: { repo: REPO, file: f, engine: 'ninfer', revision: REV } });
+    const fold = html().split('id="params-file-fold"')[1] || '';
+    assert.ok(!fold.includes('data-action="params-copy"'), 'the Windows NInfer copy entry is disabled');
+    assert.ok(!html().includes('data-action="params-copy"'), 'nothing else on the page offers the affected copy action');
+    assert.ok(fold.includes('id="h-cmd"'), 'the command preview card stays');
+    assert.match(fold, /<pre class="code"[^>]*>ninfer-serve\.exe [\s\S]*<\/pre>/, 'the read-only command preview is readable');
+    assert.ok(fold.includes(EN['params.ninfer_command_shell']), 'the disabled-copy hint is drawn beside the preview');
+    assert.ok(fold.includes('id="params-cmd-shell"'), 'the hint has its stable place in the card');
+    await params.actions['params-copy'](btn());
+    assert.equal(clipboardWrites.length, 0, 'the disabled action writes nothing to the clipboard');
+    assert.equal(clipboardFallbacks.length, 0, 'the disabled action does not use the fallback clipboard command');
+    I.setLanguage('zh-CN');
+    await params.render();
+    assert.ok(html().includes(ZH['params.ninfer_command_shell']), 'the disabled-copy hint is drawn in Chinese');
+    assert.ok(!html().includes('data-action="params-copy"'), 'the Chinese page also has no affected copy entry');
+    I.setLanguage('en');
+
+    // The same NInfer preview outside Windows keeps its copy entry and action.
+    S.hw = { os: 'linux' };
+    await open(f, { disk: launchFile(ID(f), { engine: 'ninfer' }), current: { repo: REPO, file: f, engine: 'ninfer', revision: REV } });
+    assert.ok(html().includes('data-action="params-copy"'), 'NInfer outside Windows keeps the unrelated copy entry');
+    await params.actions['params-copy'](btn());
+    assert.equal(clipboardWrites.length, 1, 'NInfer outside Windows still copies the preview');
+    assert.match(clipboardWrites[0], /^ninfer-serve\.exe /, 'the copied text is the command preview');
+
+    // Another engine on Windows keeps its copy entry and action.
+    clipboardWrites.length = 0;
+    S.hw = { os: 'windows' };
+    await open(f2, { disk: launchFile(ID(f2)), current: { repo: REPO, file: f2, engine: 'llama_cpp', revision: REV } });
+    assert.ok(html().includes('data-action="params-copy"'), 'another engine on Windows keeps its copy entry');
+    await params.actions['params-copy'](btn());
+    assert.equal(clipboardWrites.length, 1, 'another engine on Windows still copies');
+    assert.match(clipboardWrites[0], /^llama-server\.exe /, 'the unrelated copied command is unchanged');
+  } finally {
+    I.setLanguage('en');
+    S.hw = previousHw;
   }
 });
 
