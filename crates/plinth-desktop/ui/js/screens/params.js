@@ -168,12 +168,12 @@ const catOk = (key) => {
 };
 const catWhy = (key) => {
   const p = specOf(key);
-  if (!p || p.supported) return '';
+  if (!p) return '';
+  if (p.why_not === 'build_capabilities_unknown') return t('params.why_capabilities_unknown');
+  if (p.supported) return '';
   const why = p.why_not === 'format_only'
     ? 'params.why_format_only'
-    : p.why_not === 'build_capabilities_unknown'
-      ? 'params.why_capabilities_unknown'
-      : 'params.why_no_option';
+    : 'params.why_no_option';
   return t(why);
 };
 const specWhy = (key, fallback) => {
@@ -688,8 +688,12 @@ function param(key, label, why, control, term, forId, extra = '') {
   const p = specOf(key);
   const unsupported = !!p && !p.supported;
   // A control the engine has no option for says that and nothing else: the long description of an option that does not
-  // exist is noise on a first screen full of real ones.
-  const whyText = unsupported ? catWhy(key) : why || specWhy(key, '');
+  // exist is noise on a first screen full of real ones. When evidence is merely unread, keep the control editable and
+  // append the distinct unknown-capabilities explanation instead of treating it as absent or disabled.
+  const unknown = !!p && p.supported && p.why_not === 'build_capabilities_unknown';
+  const whyText = unsupported ? catWhy(key)
+    : unknown ? [why || specWhy(key, ''), catWhy(key)].filter(Boolean).join(' · ')
+    : why || specWhy(key, '');
   const unit = unitOf(key);
   // What the backend has to say beside this control (the conversation cache precision has it): each reason as an i18n key,
   // so both interface languages say the same thing, with the backend's own English sentence as the fallback.
@@ -888,9 +892,10 @@ function ninferPreview(v, name, extra, quote) {
   const parallel = Math.max(1, num(v.parallel, 1));
   const caps = T.ninferCaps;
   const ringKnown = caps ? caps.kvmem_ring === true : catOk('tuning.ninfer_kv_ring');
+  const ringUnknown = !!caps && caps.probed === false;
   const ringExplicit = v.ninfer_kv_ring === 'on' || String(v.ninfer_kv_ring_window ?? '').trim() !== '' || String(v.ninfer_kv_ring_retrieve ?? '').trim() !== '';
   const ringAuto = ringKnown && numericKv != null && numericKv < ctx && parallel === 1;
-  const ringActive = ringKnown && v.ninfer_kv_ring !== 'off' && (ringExplicit || ringAuto);
+  const ringActive = (ringKnown || (ringUnknown && ringExplicit)) && v.ninfer_kv_ring !== 'off' && (ringExplicit || ringAuto);
   const a = ['ninfer-serve.exe', quote(name), '--host', '127.0.0.1', '--port', 1221, '--model-id', quote(v.alias || name.replace(/\.ninfer$/i, '')), '--max-context', ctx];
   const binding = ninferDeviceBinding(v.devices, S.hw?.gpus || [], caps);
   a.push(...binding.args);

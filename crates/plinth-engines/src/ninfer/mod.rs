@@ -844,7 +844,12 @@ impl NinferAdapter {
             && t.ninfer_kv_ring != Some(false)
             && numeric_kv.is_some_and(|kv| kv < ctx)
             && parallel == 1;
-        let ring_active = caps.kvmem_ring && t.ninfer_kv_ring != Some(false) && (ring_explicit || ring_auto);
+        // A probed build without the ring switches keeps them off; an unprobed build lets an
+        // explicit manual request pass through rather than silently dropping it.
+        let ring_allowed = caps.kvmem_ring || (!caps.probed && ring_explicit);
+        let ring_active = ring_allowed && t.ninfer_kv_ring != Some(false) && (ring_explicit || ring_auto);
+        // Explicit options survive an unread capability cache; confirmed-missing flags stay omitted.
+        let allow = |flag: &str| caps.has(flag) || !caps.probed;
 
         let mut args: Vec<String> = Vec::new();
         macro_rules! push {
@@ -866,13 +871,13 @@ impl NinferAdapter {
         }
 
         let host_kv = t.ninfer_host_kv_mib.unwrap_or(preset_host);
-        if t.ninfer_host_cache_mib.is_some() && caps.has("--host-cache-mib") {
+        if t.ninfer_host_cache_mib.is_some() && allow("--host-cache-mib") {
             push!("--host-cache-mib", t.ninfer_host_cache_mib.unwrap_or(0));
         } else if caps.has("--host-kv-mib") {
             push!("--host-kv-mib", host_kv);
         }
         if let Some(v) = t.ninfer_kv_headroom_mib {
-            if caps.has("--kv-headroom-mib") {
+            if allow("--kv-headroom-mib") {
                 push!("--kv-headroom-mib", v);
             }
         }
@@ -941,14 +946,14 @@ impl NinferAdapter {
             push!("--top-k", t.ninfer_top_k.unwrap_or(20));
         }
         if let Some(v) = t.ninfer_min_p.as_deref() {
-            if caps.has("--min-p") {
+            if allow("--min-p") {
                 push!("--min-p", decimal_word(Some(v), 0.0));
             }
         }
-        if t.ninfer_greedy == Some(true) && caps.has("--greedy") {
+        if t.ninfer_greedy == Some(true) && allow("--greedy") {
             push!("--greedy");
         }
-        if t.ninfer_structured_output == Some(true) && caps.has("--structured-output") {
+        if t.ninfer_structured_output == Some(true) && allow("--structured-output") {
             push!("--structured-output");
         }
         if t.ninfer_derive_session_keys.unwrap_or(true) && caps.has("--derive-session-keys") {
@@ -982,26 +987,26 @@ impl NinferAdapter {
                 }
             }
             if let Some(v) = t.ninfer_vision_max_merged {
-                if caps.has("--vision-max-merged") {
+                if allow("--vision-max-merged") {
                     push!("--vision-max-merged", v);
                 }
             }
         }
         if let Some(v) = t.ninfer_media_cache_mib {
-            if caps.has("--media-cache-mib") {
+            if allow("--media-cache-mib") {
                 push!("--media-cache-mib", v);
             }
         }
 
         if let Some(path) = t.ninfer_disk_kv_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            if caps.has("--disk-kv-path") {
+            if allow("--disk-kv-path") {
                 push!("--disk-kv-path", path);
                 if let Some(gib) = t.ninfer_disk_kv_gib {
-                    if caps.has("--disk-kv-gib") {
+                    if allow("--disk-kv-gib") {
                         push!("--disk-kv-gib", gib);
                     }
                 }
-                if t.ninfer_disk_kv_restore == Some(true) && caps.has("--disk-kv-restore") {
+                if t.ninfer_disk_kv_restore == Some(true) && allow("--disk-kv-restore") {
                     push!("--disk-kv-restore");
                 }
             }
@@ -1009,7 +1014,7 @@ impl NinferAdapter {
 
         // Optional KV ring switches are environment variables, not command-line options.
         let mut env: BTreeMap<String, String> = BTreeMap::new();
-        if caps.kvmem_ring {
+        if caps.kvmem_ring || ring_active {
             if caps.host_pageable {
                 env.insert("NINFER_HOST_PAGEABLE".into(), "1".into());
             }
@@ -1265,6 +1270,42 @@ mod tests {
         assert!(!spec.args.iter().any(|a| a == "--auto-long-anchors"));
         assert_eq!(spec.args[spec.args.len() - 2..], ["--custom", "1"]);
         assert_eq!(spec.env.get("CUDA_DEVICE_ORDER").map(String::as_str), Some("PCI_BUS_ID"));
+    }
+
+    #[test]
+    fn unprobed_ninfer_passes_explicit_options_instead_of_dropping_them() {
+        let tuning = Tuning {
+            ninfer_host_cache_mib: Some(1024),
+            ninfer_kv_headroom_mib: Some(512),
+            ninfer_min_p: Some("0.05".into()),
+            ninfer_greedy: Some(true),
+            ninfer_structured_output: Some(true),
+            ninfer_vision_max_merged: Some(2),
+            ninfer_media_cache_mib: Some(64),
+            ninfer_disk_kv_path: Some("/tmp/ninfer-kv".into()),
+            ninfer_disk_kv_gib: Some(8),
+            ninfer_disk_kv_restore: Some(true),
+            ninfer_kv_ring: Some(true),
+            ninfer_kv_ring_window: Some(2048),
+            ninfer_kv_ring_retrieve: Some(1024),
+            ninfer_vision: Some(true),
+            ..Default::default()
+        };
+        let p = prepared_with(tuning, Vec::new());
+        let spec = NinferAdapter::new(Library::new(std::env::temp_dir())).launch_spec_with(&p, &preset(PresetId::Balanced), &Capabilities::default(), true, true, &HardwareFacts::default());
+        assert_eq!(value_after(&spec.args, "--host-cache-mib").as_deref(), Some("1024"));
+        assert_eq!(value_after(&spec.args, "--kv-headroom-mib").as_deref(), Some("512"));
+        assert_eq!(value_after(&spec.args, "--min-p").as_deref(), Some("0.05"));
+        assert!(spec.args.iter().any(|a| a == "--greedy"));
+        assert!(spec.args.iter().any(|a| a == "--structured-output"));
+        assert_eq!(value_after(&spec.args, "--vision-max-merged").as_deref(), Some("2"));
+        assert_eq!(value_after(&spec.args, "--media-cache-mib").as_deref(), Some("64"));
+        assert_eq!(value_after(&spec.args, "--disk-kv-path").as_deref(), Some("/tmp/ninfer-kv"));
+        assert_eq!(value_after(&spec.args, "--disk-kv-gib").as_deref(), Some("8"));
+        assert!(spec.args.iter().any(|a| a == "--disk-kv-restore"));
+        assert_eq!(spec.env.get("NINFER_KV_WINDOW").map(String::as_str), Some("2048"));
+        assert_eq!(spec.env.get("NINFER_KV_RETRIEVE").map(String::as_str), Some("1024"));
+        assert_eq!(spec.env.get("NINFER_KV_RING").map(String::as_str), Some("1"));
     }
 
     #[test]

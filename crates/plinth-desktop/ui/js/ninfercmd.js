@@ -53,7 +53,9 @@ export function ninferDeviceBinding(selected, gpus, caps) {
 
 export function ninferRingEnv(caps, ringActive, window, retrieve) {
   const env = [];
-  if (!caps || !caps.kvmem_ring) return env;
+  // A probed build that lacks the ring switches keeps them off; an unprobed build lets an
+  // explicit manual ring request through instead of silently dropping it.
+  if (!caps || (!caps.kvmem_ring && (caps.probed === true || !ringActive))) return env;
   if (caps.host_pageable) env.push(['NINFER_HOST_PAGEABLE', '1']);
   if (caps.host_backed_reuse) env.push(['NINFER_KV_REUSE_HOSTBACKED', '1']);
   if (caps.ternary_fast) env.push(['NINFER_TERNARY_PTQ1_FAST', '1']);
