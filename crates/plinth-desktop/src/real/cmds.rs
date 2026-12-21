@@ -582,6 +582,7 @@ pub(super) async fn publish_instance_inner(
         None => view.mmproj.clone(),
     };
     info.options.mmproj = mmproj.clone();
+    let actual_build = info.build.clone();
     let Some(publication_generation) = host.adopt_runner_run(info, runner_generation, runner.clone(), host_events) else {
         return Err(UiErr::of(Coded::new(Code::InstanceFailed).with("alias", alias.to_string()).with("detail", "the instance exited before it could be published")));
     };
@@ -616,6 +617,7 @@ pub(super) async fn publish_instance_inner(
             i.name = name;
             i.file = file;
             i.engine = engine;
+            i.build = Some(actual_build);
             i.ctx = ctx;
             i.started_ms = super::state::now_ms();
             i.library_id = Some(library_id);

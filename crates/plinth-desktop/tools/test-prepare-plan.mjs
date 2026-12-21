@@ -295,6 +295,59 @@ test('Prepare follows live instance changes and a stale launch action cannot res
   }
 });
 
+test('Prepare matches the running build and never reports an unknown build as already switched', async () => {
+  reset('ninfer');
+  planDelay = 0;
+  const builds = [
+    { version: '120a', backend: 'cuda13', value: '120a-cuda13' },
+    { version: '86', backend: 'cuda13', value: '86-cuda13' },
+  ];
+  S.engines = [{ id: 'ninfer', name: 'NInfer', installed: true, builds }];
+  const selectedPlan = (req) => ({
+    ...planFor(req),
+    selected_build: { engine: 'ninfer', version: req.build ? req.build.split('-')[0] : '120a', backend: 'cuda13' },
+  });
+  planMode = selectedPlan;
+  S.current = { repo, file: 'm.gguf', engine: 'ninfer', build: '120a-cuda13' };
+  S.instance = { state: 'running', repo, file: 'm.gguf', engine: 'ninfer', build: { engine: 'ninfer', version: '120a', backend: 'cuda13' } };
+  await prepare.render();
+  assert.equal(store.isRunningSelection(S.current, { engine: 'ninfer', version: '120a', backend: 'cuda13' }), true, 'the matching running build is the selection');
+  assert.match(prepareEl.innerHTML, /id="btn-run"[^>]*data-to="chat"/, 'the matching running build offers Chat Now');
+
+  // Selecting another build is not the running selection; rendering never stops or switches the instance.
+  calls.length = 0;
+  S.current = { ...S.current, build: '86-cuda13' };
+  await prepare.render();
+  assert.equal(store.isRunningSelection(S.current), false, 'a different selected build is not the running selection');
+  assert.equal(store.isRunningSelection(S.current, { engine: 'ninfer', version: '86', backend: 'cuda13' }), false, 'the running 120a build is not the selected 86 build');
+  assert.doesNotMatch(prepareEl.innerHTML, /id="btn-run"[^>]*data-to="chat"/, 'Chat Now is not offered for another build');
+  assert.match(prepareEl.innerHTML, /id="btn-run"[^>]*data-mode="prepare_and_start"/, 'another build can be prepared and started explicitly');
+  assert.equal(calls.filter(([c]) => c === 'instance_stop' || c === 'instance_switch').length, 0, 'showing another build never stops or switches the running instance');
+
+  // A resolved plan build that differs from the running build is also not a match (no explicit selection needed).
+  S.current = { repo, file: 'm.gguf', engine: 'ninfer' };
+  S.instance = { state: 'running', repo, file: 'm.gguf', engine: 'ninfer', build: { engine: 'ninfer', version: '120a', backend: 'cuda13' } };
+  planMode = (req) => ({ ...planFor(req), selected_build: { engine: 'ninfer', version: '86', backend: 'cuda13' } });
+  prepare.invalidatePlan();
+  calls.length = 0;
+  await prepare.render();
+  assert.equal(store.isRunningSelection(S.current, { engine: 'ninfer', version: '86', backend: 'cuda13' }), false, 'a different resolved plan build is not the running selection');
+  assert.doesNotMatch(prepareEl.innerHTML, /id="btn-run"[^>]*data-to="chat"/, 'Chat Now is not offered when the resolved build differs');
+  assert.match(prepareEl.innerHTML, /id="btn-run"[^>]*data-mode="prepare_and_start"/);
+
+  // Unknown running build identity must not be reported as the selected build already running.
+  S.current = { repo, file: 'm.gguf', engine: 'ninfer', build: '120a-cuda13' };
+  S.instance = { state: 'running', repo, file: 'm.gguf', engine: 'ninfer' };
+  planMode = (req) => ({ ...planFor(req), selected_build: { engine: 'ninfer', version: '120a', backend: 'cuda13' } });
+  prepare.invalidatePlan();
+  calls.length = 0;
+  await prepare.render();
+  assert.equal(store.isRunningSelection(S.current, { engine: 'ninfer', version: '120a', backend: 'cuda13' }), false, 'an unknown running build cannot prove a match');
+  assert.doesNotMatch(prepareEl.innerHTML, /id="btn-run"[^>]*data-to="chat"/, 'an unknown running build does not get the Chat Now shortcut');
+  assert.match(prepareEl.innerHTML, /id="btn-run"[^>]*data-mode="prepare_and_start"/);
+  assert.equal(calls.filter(([c]) => c === 'instance_stop' || c === 'instance_switch').length, 0, 'unknown identity never stops or evicts the instance');
+});
+
 test('an instance becoming ready during planning prevents a second launch', async () => {
   reset();
   const pending = prepare.start();

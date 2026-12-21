@@ -773,10 +773,19 @@ export function serverLibraryRow() {
 
 /** Both the library and Prepare must avoid restarting the file already in use (#163). A file id names the folder, so
  *  `main` and `v2` holding the same file are not the same file; an identity-less selection is the old default, whose
- *  unpinned start reads the folder named `main` (so only a `main` instance can be that selection's own). */
-export function isRunningSelection(sel) {
+ *  unpinned start reads the folder named `main` (so only a `main` instance can be that selection's own). The running
+ *  build is part of the identity when the selection or its resolved plan names one: a different or unknown running
+ *  build is never reported as the running selection. */
+export function isRunningSelection(sel, planBuild = null) {
   const i = S.instance;
   if (!sel || !running() || i.repo !== sel.repo || i.file !== sel.file || i.engine !== sel.engine) return false;
+  const selected = buildKeyOf(sel.build), planned = buildKeyOf(planBuild);
+  if (selected && planned && selected !== planned) return false;
+  const wanted = selected || planned;
+  if (wanted) {
+    const actual = buildKeyOf(i.build);
+    if (!actual || actual !== wanted) return false;
+  }
   if ((i.revision || '') !== (sel.revision || '')) return false;
   // A commit is already an exact identity (the revision above compares it).
   if (i.revision || sel.revision) return true;

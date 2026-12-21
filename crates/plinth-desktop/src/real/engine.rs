@@ -625,7 +625,7 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
         }
     }
     let show_starting = || set_instance(app, handle, |i| {
-        *i = Instance { state: "starting", repo: repo.into(), revision: super::library::loaded_revision(&root, &path), library_id: model_id.clone(), name: name.clone(), file: file.into(), engine: eng_id.into(), message: Some(Coded::new(Code::InstPreparing)), ..Instance::stopped() };
+        *i = Instance { state: "starting", repo: repo.into(), revision: super::library::loaded_revision(&root, &path), library_id: model_id.clone(), name: name.clone(), file: file.into(), engine: eng_id.into(), build: build.cloned(), message: Some(Coded::new(Code::InstPreparing)), ..Instance::stopped() };
     });
     if !stop_first { show_starting(); }
     // A download can change the selected library while the old host still serves requests.
@@ -955,6 +955,7 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
     // the start is replaced here; later monitor events see this exact instance id as UI-owned.
     let port = app.settings.lock().unwrap().gateway_port;
     let revision_page = super::library::loaded_revision(&root, &path);
+    let actual_build = host.running().map(|r| r.build).or_else(|| rep.options.build.clone()).or_else(|| build.cloned());
     let successor = Instance {
         state: "running",
         repo: repo.to_string(),
@@ -963,6 +964,7 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
         name: name.clone(),
         file: file.to_string(),
         engine: eng_id.to_string(),
+        build: actual_build,
         port,
         pid,
         vram_mb: vram_used,

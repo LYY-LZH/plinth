@@ -365,6 +365,7 @@ const engineInventoryKey = () => (S.engines || []).map((e) => [
   e?.id || '', e?.installed ? 1 : 0, e?.build || '', ...(e?.builds || []).map(buildValueOf),
 ].join('~')).join(';');
 const enginePlanKey = () => `${S.enginesRev ?? 0}:${engineInventoryKey()}`;
+const planBuildOf = (plan) => buildKeyOf(plan?.selected_build || plan?.q4?.selected_build);
 let knownEngines = '';
 
 export const planKeyOf = (cur, root = P.root || S.settings?.library_root) => (cur ? `${cur.repo}|${cur.file}|${cur.revision}|${cur.library_id || ''}|${cur.engine}|${buildKeyOf(cur.build)}|${cur.source || ''}|${cur.smart_source_commit || ''}|${root}|${S.settings?.mock_fail}|${S.library.length}|${enginePlanKey()}` : '');
@@ -472,7 +473,7 @@ export async function start(mode = 'prepare_and_start') {
     confirmed = true;
   }
   // An instance can finish starting while the plan or confirmation is open.
-  if (mode === 'prepare_and_start' && isRunningSelection(S.current)) return 'running';
+  if (mode === 'prepare_and_start' && isRunningSelection(S.current, planBuildOf(plan))) return 'running';
   const task = await api.run(plan.id, mode, confirmed);
   newRun(task, plan, mode);
   return task;
@@ -530,7 +531,7 @@ export async function render() {
 
 function drawPlanPage(c, f, cur, run, busy, plan) {
   const focused = document.activeElement?.id === 'btn-run';
-  const ready = isRunningSelection(cur);
+  const ready = isRunningSelection(cur, planBuildOf(plan));
   const startProblems = plan?.native_download?.start_problems || [];
   const nativeStartBlocked = startProblems.length > 0;
   const root = (plan?.library_root) || S.settings?.library_root;
@@ -656,7 +657,7 @@ export function update(what) {
 
 let submitting = false;
 async function submit(mode, button) {
-  if (mode === 'prepare_and_start' && isRunningSelection(S.current)) { go('chat'); return; }
+  if (mode === 'prepare_and_start' && isRunningSelection(S.current, planBuildOf(currentPlan()))) { go('chat'); return; }
   if (submitting) return;
   submitting = true;
   try {
