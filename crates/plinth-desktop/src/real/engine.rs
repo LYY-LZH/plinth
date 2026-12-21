@@ -771,7 +771,7 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
             if plinth_engines::engine_build::selected_build(&lib, adapter_dyn.id(), Some(want)).is_none() {
                 return Err(fail(ui(Code::NoBuild, &[("engine", json!(eng_label))], &[])));
             }
-            opts.build = Some(want.clone());
+            opts.build = Some((*want).clone());
         }
         Ok((preset_id, opts, profile_used))
     };
@@ -781,7 +781,7 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
         last_good::apply_once(app, &lib, id, adapter_dyn.id(), preset_id, profile_used.as_deref(), &mut opts).map_err(fail)?;
     }
     if let Some(want) = build {
-        opts.build = Some(want.clone());
+        opts.build = Some((*want).clone());
     }
     // The actual resolved PLE table (saved choice, profile or launch file) is part of the approval identity: check it now,
     // before an existing model is stopped, and let the host check it again under its locks before the process starts.

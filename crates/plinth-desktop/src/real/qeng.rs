@@ -861,7 +861,7 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
     let selected_build: Option<plinth_engines::BuildRef> = if plan.json["selected_build"].is_null() {
         None
     } else {
-        serde_json::from_value(plan.json["selected_build"].clone()).ok()
+        serde_json::from_value::<plinth_engines::BuildRef>(plan.json["selected_build"].clone()).ok()
     };
     let confirmed_download = plan.json["confirm"]["download_bytes"].as_u64().unwrap_or(0);
     let confirmed_write = plan.json["confirm"]["write_bytes"].as_u64().unwrap_or(0);
@@ -1506,7 +1506,7 @@ fn an_installed_build_needs_no_downloadable_package_307() {
         assert_eq!(plinth_engines::active::read(&lib, EngineId::Ninfer).unwrap().active, older, "an explicit selection does not rewrite active.json");
         let row = info(&app, &root, &hw, EngineId::Ninfer);
         let listed: Vec<&str> = row["builds"].as_array().unwrap().iter().map(|b| b["version"].as_str().unwrap()).collect();
-        assert_eq!(listed, ["2025.1", "2025.2"], "the Prepare build list uses the installed builds with active first: {row}");
+        assert_eq!(listed, vec!["2025.1", "2025.2"], "the Prepare build list uses the installed builds with active first: {row}");
         let missing = plinth_engines::BuildRef { engine: EngineId::Ninfer, version: "missing".into(), backend };
         let err = native_install_estimate_blocking(&app, &root, EngineId::Ninfer, &hw, None, Some(&missing)).unwrap_err();
         assert_eq!(err.coded.code, Code::NoBuild, "a missing explicit build is refused, never replaced by the first build");
