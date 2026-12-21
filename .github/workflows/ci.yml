@@ -171,6 +171,39 @@ jobs:
             if (!lines.has('test ' + name + ' ... ok')) throw new Error('Missing pass for ' + name)
           }
 
+      # NInfer is Windows-only: the library --lib step above does not select the desktop test
+      # harness, and ninfer_review is an integration test that generates temp fixtures without
+      # a real engine or model. Run those focused cases on PRs that touch the NInfer paths.
+      - name: NInfer focused tests on related PRs
+        if: github.event_name == 'pull_request'
+        shell: node {0}
+        run: |
+          const { execFileSync } = require('node:child_process')
+          const changed = execFileSync('git', ['diff', '--name-only', 'HEAD^1', 'HEAD', '--',
+            '.github/workflows/ci.yml',
+            'crates/plinth-engines/src/ninfer',
+            'crates/plinth-engines/src/params.rs',
+            'crates/plinth-engines/src/routes.rs',
+            'crates/plinth-desktop/src/real/native_hub.rs',
+            'crates/plinth-desktop/src/real/native_hub',
+            'crates/plinth-desktop/src/real/qeng.rs',
+            'crates/plinth-desktop/src/real/prepare.rs',
+            'crates/plinth-desktop/src/real/engine.rs',
+            'crates/plinth-desktop/src/real/library.rs',
+            'crates/plinth-desktop/ui/js/ninfercmd.js',
+            'crates/plinth-cli/tests/ninfer_review.rs',
+          ], { encoding: 'utf8' })
+          if (!changed) {
+            console.log('No NInfer-related changes')
+            process.exit(0)
+          }
+          execFileSync('cargo', ['test', '-p', 'plinth-cli', '--test', 'ninfer_review'], {
+            stdio: 'inherit'
+          })
+          execFileSync('cargo', ['test', '-p', 'plinth-desktop', '--lib', 'ninfer'], {
+            stdio: 'inherit'
+          })
+
       # Issue #36, point 3: no language string of the installer may still contain a placeholder.
       # Without a rendered installer (nothing is built here) it reads the template's own strings;
       # the full check against the rendered setup runs with the build (see the pull request).

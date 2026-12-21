@@ -8,16 +8,24 @@ export function ninferDeviceBinding(selected, gpus, caps) {
     ? [...new Set(selected.map(Number).filter(Number.isFinite))].sort((a, b) => a - b)
     : [];
   if (!cards.length) return { args, env };
-  const byIndex = new Map((gpus || []).map((g, i) => [Number.isInteger(g?.engine_index) ? g.engine_index : i, g]));
-  const valid = cards.filter((n) => byIndex.has(n));
-  if (!valid.length) return { args, env };
+  const byIndex = new Map();
+  for (const [i, g] of (gpus || []).entries()) {
+    // Virtual display adapters are in the UI hardware list with engine_index: null; they are
+    // not hardware-fact cards and must not shadow a real card's index.
+    if (Object.prototype.hasOwnProperty.call(g || {}, 'engine_index') && !Number.isInteger(g.engine_index)) continue;
+    byIndex.set(Number.isInteger(g?.engine_index) ? g.engine_index : i, g);
+  }
   const nvidia = [...byIndex.entries()]
     .filter(([, g]) => String(g?.vendor || '').toLowerCase() === 'nvidia')
     .sort((a, b) => a[0] - b[0])
     .map(([n]) => n);
   // Like ninfer::device_binding, an explicitly selected list that names a missing or non-NVIDIA
   // card is reported as unknown instead of being collapsed onto the usable subset.
-  const ordinals = valid.map((n) => nvidia.indexOf(n));
+  const ordinals = cards.map((n) => {
+    const g = byIndex.get(n);
+    if (!g || String(g?.vendor || '').toLowerCase() !== 'nvidia') return -1;
+    return nvidia.indexOf(n);
+  });
   if (ordinals.some((i) => i < 0)) return { args, env };
   const hasFlag = (flag, legacy) => caps
     ? caps.probed === true && (Array.isArray(caps.flags) ? caps.flags : []).includes(flag)
@@ -57,11 +65,26 @@ export function ninferRingEnv(caps, ringActive, window, retrieve) {
   return env;
 }
 
+/**
+ * Query value for an explicit installed engine build. `BuildRef::dir_name` is `<version>-<backend>`;
+ * the catalog route resolves it against the installed builds (and reports unknown if it is missing).
+ */
+export function buildQueryValue(build) {
+  if (!build) return '';
+  if (typeof build === 'string') return build;
+  if (typeof build === 'object' && build.version != null && build.backend != null) {
+    return `${build.version}-${build.backend}`;
+  }
+  return '';
+}
+
 /** The launch environment written ahead of the executable for the shell the person copies into. */
 export function shellEnvPrefix(env, windows) {
   if (!env?.length) return '';
   const sorted = [...env].sort(([a], [b]) => a.localeCompare(b));
+  // Windows copies target PowerShell: `$env:NAME = 'value'`. cmd.exe's `set "NAME=value" && ...`
+  // is rejected by PowerShell, and the Parameters card names this shell beside the command.
   return windows
-    ? sorted.map(([k, v]) => `set "${k}=${v}" && `).join('')
+    ? sorted.map(([k, v]) => `$env:${k} = '${String(v).replace(/'/g, "''")}'; `).join('')
     : sorted.map(([k, v]) => `${k}=${v} `).join('');
 }

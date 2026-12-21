@@ -3,7 +3,7 @@
 // Run: node --test tools/test-ninfercmd.mjs
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { ninferDeviceBinding, ninferRingEnv, shellEnvPrefix } from '../ui/js/ninfercmd.js';
+import { buildQueryValue, ninferDeviceBinding, ninferRingEnv, shellEnvPrefix } from '../ui/js/ninfercmd.js';
 
 const GPUS = [
   { name: 'Intel Arc', vendor: 'intel', engine_index: 0 },
@@ -40,6 +40,26 @@ test('automatic loading keeps no explicit device binding and a non-NVIDIA card i
   assert.deepEqual(ninferDeviceBinding([0], GPUS, CAPS), { args: [], env: [] });
   // An explicitly selected list mixing an Intel card and an NVIDIA card is not collapsed onto the NVIDIA subset.
   assert.deepEqual(ninferDeviceBinding([0, 1], GPUS, CAPS), { args: [], env: [] });
+  // A card index that is not in the hardware facts is also not dropped to bind the rest.
+  assert.deepEqual(ninferDeviceBinding([1, 9], GPUS, CAPS), { args: [], env: [] });
+});
+
+test('ordered UI hardware lists keep engine_index and ignore virtual display adapters', () => {
+  const ordered = [
+    { name: 'Intel Arc', vendor: 'intel', engine_index: 0 },
+    { name: 'Virtual display', vendor: 'other', engine_index: null },
+    { name: 'NVIDIA render', vendor: 'nvidia', engine_index: 2 },
+    { name: 'NVIDIA helper', vendor: 'nvidia', engine_index: 1 },
+  ];
+  assert.deepEqual(ninferDeviceBinding([2], ordered, CAPS), {
+    args: ['--device', '1'],
+    env: [['CUDA_DEVICE_ORDER', 'PCI_BUS_ID']],
+  });
+  assert.deepEqual(ninferDeviceBinding([1, 2], ordered, CAPS), {
+    args: ['--devices', '0,1'],
+    env: [['CUDA_DEVICE_ORDER', 'PCI_BUS_ID']],
+  });
+  assert.deepEqual(ninferDeviceBinding([2, 0], ordered, CAPS), { args: [], env: [] });
 });
 
 test('KV ring environment matches the effective launch settings', () => {
@@ -59,9 +79,24 @@ test('KV ring environment matches the effective launch settings', () => {
   assert.deepEqual(ninferRingEnv({ ...CAPS, kvmem_ring: false }, true, 8192, 512), []);
 });
 
-test('the copied command carries environment assignments for batch and POSIX shells', () => {
+test('the copied command carries environment assignments in the advertised shell', () => {
   const env = [['CUDA_DEVICE_ORDER', 'PCI_BUS_ID'], ['NINFER_KV_RING', '1']];
-  assert.equal(shellEnvPrefix(env, true), 'set "CUDA_DEVICE_ORDER=PCI_BUS_ID" && set "NINFER_KV_RING=1" && ');
+  assert.equal(shellEnvPrefix(env, true), "$env:CUDA_DEVICE_ORDER = 'PCI_BUS_ID'; $env:NINFER_KV_RING = '1'; ");
   assert.equal(shellEnvPrefix(env, false), 'CUDA_DEVICE_ORDER=PCI_BUS_ID NINFER_KV_RING=1 ');
   assert.equal(shellEnvPrefix([], true), '');
+
+  // Windows copies use PowerShell syntax and keep both the selected device visibility and KV ring.
+  const caps = { probed: true, flags: [], kvmem_ring: true };
+  const binding = ninferDeviceBinding([1, 2], GPUS, caps);
+  const combined = [...binding.env, ...ninferRingEnv(caps, true, 8192, null)];
+  assert.equal(
+    shellEnvPrefix(combined, true),
+    "$env:CUDA_DEVICE_ORDER = 'PCI_BUS_ID'; $env:CUDA_VISIBLE_DEVICES = '0,1'; $env:NINFER_KV_RING = '1'; $env:NINFER_KV_WINDOW = '8192'; ",
+  );
+});
+
+test('an explicit build reference becomes the catalog query value', () => {
+  assert.equal(buildQueryValue({ version: '120a', backend: 'cuda13' }), '120a-cuda13');
+  assert.equal(buildQueryValue('120a-cuda13'), '120a-cuda13');
+  assert.equal(buildQueryValue(null), '');
 });

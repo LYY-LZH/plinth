@@ -736,23 +736,37 @@ fn device_binding(hw: &HardwareFacts, opts: &LaunchOptions, caps: &Capabilities)
 
     let requested = opts.tuning.devices.clone().unwrap_or(Devices::Auto);
     let explicit = matches!(requested, Devices::Cards(_));
+    let explicit_cards = match &requested { Devices::Cards(w) => Some(w.as_slice()), _ => None };
+    // An explicit request that names a missing or non-NVIDIA card cannot be mapped without
+    // silently collapsing it onto a subset. Leave the engine to choose and report it as unknown.
+    let bad_explicit = explicit_cards.is_some_and(|w| w.iter().any(|i| !matches!(hw.gpus.get(*i), Some(g) if g.vendor == GpuVendor::Nvidia)));
     let (chosen, _) = hw.launch_gpus(&requested, Some(GpuVendor::Nvidia), opts.force_cpu, true);
     let selected = GpuSet {
-        indices: chosen.indices.iter().copied().filter(|i| hw.gpus.get(*i).is_some_and(|g| g.vendor == GpuVendor::Nvidia)).collect(),
+        indices: if bad_explicit { Vec::new() } else {
+            chosen.indices.iter().copied().filter(|i| hw.gpus.get(*i).is_some_and(|g| g.vendor == GpuVendor::Nvidia)).collect()
+        },
     };
     let ordinals = hw.vendor_indices(&selected);
     let mut notes = Vec::new();
     if matches!(requested, Devices::Cpu) {
         notes.push("NInfer needs an NVIDIA GPU; the CPU device choice is ignored.".to_string());
     }
-    for index in &chosen.indices {
+    for index in explicit_cards.into_iter().flatten() {
         match hw.gpus.get(*index) {
             Some(g) if g.vendor != GpuVendor::Nvidia => notes.push(format!("Card {} ({}) is not NVIDIA; NInfer cannot use that selection.", index + 1, g.name)),
             None => notes.push(format!("Card {} has no hardware facts and was not replaced with another card.", index + 1)),
             _ => {}
         }
     }
-    let mut plan = if ordinals.len() != selected.indices.len() {
+    let mut plan = if bad_explicit {
+        GpuPlan::engine_chooses(
+            requested.clone(),
+            Supported::Unknown,
+            "the explicit selection includes a card that is missing or not NVIDIA; NInfer was left to choose its own device; select only NVIDIA cards",
+            GpuSet::default(),
+            Vec::new(),
+        )
+    } else if ordinals.len() != selected.indices.len() {
         GpuPlan::engine_chooses(requested.clone(), Supported::Unknown, "the selected cards have no stable NVIDIA CUDA ordinal mapping", GpuSet::default(), Vec::new())
     } else if !explicit {
         let assumed = selected.indices.first().copied().map(|i| GpuSet { indices: vec![i] }).unwrap_or_default();
@@ -782,7 +796,7 @@ fn device_binding(hw: &HardwareFacts, opts: &LaunchOptions, caps: &Capabilities)
             requested.clone(),
             Supported::Unclear { why: "the build documents no multi-device list".into() },
             "This NInfer build does not document a multi-device spread. All requested cards remain visible, but which of them runs is unknown; select one card for a guaranteed choice.",
-            GpuSet::default(),
+            selected.clone(),
             Vec::new(),
         )
         .with_env(GpuPlan::cuda_visibility(&ordinals))
@@ -1530,5 +1544,109 @@ mod tests {
         assert_eq!(env.iter().find(|(k, _)| k == "CUDA_VISIBLE_DEVICES").map(|(_, v)| v.as_str()), Some("0,1"));
         assert!(plan.unknown.is_some());
         assert!(plan.notes.iter().any(|n| n.contains("not collapsed")));
+        assert_eq!(plan.assumed.indices, [1, 2], "selected NVIDIA cards stay the estimate/auto-load candidates");
+        assert_eq!(plan.estimate_set(&hw).indices, [1, 2]);
+    }
+
+    #[test]
+    fn explicit_multicard_with_unprobed_capabilities_stays_a_usable_selection_for_autoload() {
+        let hw = mixed_hardware();
+        let p = prepared_with(Tuning { devices: Some(Devices::Cards(vec![1, 2])), ..Default::default() }, Vec::new());
+        // Both an empty capability cache and a probed build without --devices take the
+        // CUDA-visibility fallback; neither may leave the assumed card set empty.
+        for caps in [Capabilities::default(), {
+            let mut c = full_caps(false);
+            c.flags.remove("--devices");
+            c
+        }] {
+            let (args, env, plan) = device_binding(&hw, &p.options, &caps);
+            assert!(!args.iter().any(|a| a == "--device" || a == "--devices"), "{args:?}");
+            let visible = env.iter().find(|(k, _)| k == "CUDA_VISIBLE_DEVICES").map(|(_, v)| v.as_str());
+            assert_eq!(visible, Some("0,1"));
+            assert_eq!(plan.assumed.indices, [1, 2], "the explicit selection remains the fallback candidate set");
+            assert_eq!(plan.estimate_set(&hw).indices, [1, 2]);
+            let report = crate::fit::estimate_with(
+                EngineId::Ninfer,
+                &p.model,
+                &p.options,
+                PresetId::Balanced,
+                Backend::Cuda13,
+                &hw,
+                &crate::fit::Mode { auto: true, gpus: Some(plan) },
+            );
+            assert!(!report.message.contains("no graphics card"), "auto-load must not reject the selection as cardless: {report:?}");
+        }
+    }
+
+    #[test]
+    fn explicit_mixed_or_missing_card_selections_are_not_collapsed() {
+        let hw = mixed_hardware();
+        let caps = full_caps(false);
+        for cards in [vec![0, 1], vec![1, 9], vec![0]] {
+            let options = LaunchOptions {
+                tuning: Tuning { devices: Some(Devices::Cards(cards.clone())), ..Default::default() },
+                ..Default::default()
+            };
+            let (args, env, plan) = device_binding(&hw, &options, &caps);
+            assert!(args.is_empty(), "selection {cards:?} must not collapse to a device flag: {args:?}");
+            assert!(env.is_empty(), "selection {cards:?} must not collapse to visibility: {env:?}");
+            assert!(plan.effective.indices.is_empty(), "selection {cards:?} must not name another physical card: {plan:?}");
+            assert!(plan.unknown.is_some(), "selection {cards:?} must be reported as unknown: {plan:?}");
+        }
+    }
+
+    #[test]
+    fn js_and_rust_device_bindings_agree_on_mixed_vendor_hardware() {
+        use std::process::Command;
+
+        let hw = mixed_hardware();
+        let caps = full_caps(false);
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../plinth-desktop/ui/js/ninfercmd.js");
+        let script = script.to_string_lossy().replace('\\', "/");
+        // The UI receives ordered_gpus (primary first) with engine_index pointing at the probe-order
+        // hardware facts, plus virtual display adapters whose engine_index is null.
+        let ui_gpus = serde_json::json!([
+            { "name": "NVIDIA render", "vendor": "nvidia", "engine_index": 2 },
+            { "name": "Intel Arc", "vendor": "intel", "engine_index": 0 },
+            { "name": "Virtual display", "vendor": "other", "engine_index": null },
+            { "name": "NVIDIA helper", "vendor": "nvidia", "engine_index": 1 }
+        ]);
+        let js_caps = serde_json::json!({ "probed": true, "flags": ["--device", "--devices"] });
+        let node_program = r#"
+import { pathToFileURL } from 'node:url';
+const mod = await import(pathToFileURL(process.env.NINFER_JS).href);
+const input = JSON.parse(process.env.NINFER_INPUT);
+console.log(JSON.stringify(mod.ninferDeviceBinding(input.selected, input.gpus, input.caps)));
+"#;
+        let cases: &[(Vec<usize>, Vec<usize>, Vec<&str>, Vec<(&str, &str)>)] = &[
+            (vec![1], vec![1], vec!["--device", "0"], vec![("CUDA_DEVICE_ORDER", "PCI_BUS_ID")]),
+            (vec![2], vec![2], vec!["--device", "1"], vec![("CUDA_DEVICE_ORDER", "PCI_BUS_ID")]),
+            (vec![1, 2], vec![1, 2], vec!["--devices", "0,1"], vec![("CUDA_DEVICE_ORDER", "PCI_BUS_ID")]),
+            (vec![0, 1], vec![], vec![], vec![]),
+            (vec![1, 9], vec![], vec![], vec![]),
+        ];
+        for (selected, physical, expected_args, expected_env) in cases {
+            let options = LaunchOptions {
+                tuning: Tuning { devices: Some(Devices::Cards(selected.clone())), ..Default::default() },
+                ..Default::default()
+            };
+            let (args, env, plan) = device_binding(&hw, &options, &caps);
+            let expected_env: Vec<(String, String)> = expected_env.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
+            assert_eq!(args, *expected_args, "Rust args for {selected:?}");
+            assert_eq!(env, expected_env, "Rust env for {selected:?}");
+            assert_eq!(plan.effective.indices, *physical, "Rust physical cards for {selected:?}");
+
+            let input = serde_json::json!({ "selected": selected, "gpus": ui_gpus, "caps": js_caps });
+            let output = Command::new("node")
+                .args(["--input-type=module", "-e", node_program])
+                .env("NINFER_JS", &script)
+                .env("NINFER_INPUT", input.to_string())
+                .output();
+            let Ok(output) = output else { return; };
+            assert!(output.status.success(), "node preview failed: {}", String::from_utf8_lossy(&output.stderr));
+            let js: serde_json::Value = serde_json::from_slice(&output.stdout).expect("node preview JSON");
+            assert_eq!(js["args"], serde_json::json!(expected_args), "JS args for {selected:?}");
+            assert_eq!(js["env"], serde_json::json!(expected_env), "JS env for {selected:?}");
+        }
     }
 }

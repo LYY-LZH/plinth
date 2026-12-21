@@ -81,7 +81,11 @@ pub async fn top_downloads_gguf(client: &HfClient, limit: usize) -> Result<Vec<M
 /// GGUF repositories matching free text, most downloaded first. The query is percent-encoded, so a
 /// Chinese query reaches the API as UTF-8 and is matched against the repository's name and tags.
 pub async fn search_gguf(client: &HfClient, query: &str, limit: usize) -> Result<Vec<ModelHit>> {
-    list(client, &format!("filter=gguf&search={}&sort=downloads&limit={limit}", pct_encode(query, false))).await
+    let hits = list(client, &format!("filter=gguf&search={}&sort=downloads&limit={limit}", pct_encode(query, false))).await?;
+    // A registry can answer a GGUF-filtered query with repositories that are not GGUF (for example
+    // when the filter is ignored). Drop those before applying the requested limit so non-GGUF hits
+    // can never take slots from the GGUF-only search.
+    Ok(hits.into_iter().filter(|h| h.is_gguf).take(limit).collect())
 }
 
 /// Native NInfer repositories (`library_name: ninfer`) matching free text, most downloaded first.

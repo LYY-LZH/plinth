@@ -129,6 +129,10 @@ impl Capabilities {
 /// Option lines start in the two-space column and are separated from their description by two
 /// or more spaces; wrapped description lines are indented much further and never begin an option.
 pub fn parse_help(text: &str) -> Capabilities {
+    parse_help_for(text, cfg!(windows))
+}
+
+fn parse_help_for(text: &str, windows: bool) -> Capabilities {
     let lines: Vec<&str> = text.lines().collect();
     let mut caps = Capabilities::default();
     let mut descriptions: HashMap<String, String> = HashMap::new();
@@ -175,7 +179,13 @@ pub fn parse_help(text: &str) -> Capabilities {
         }
     }
 
-    caps.probed = !caps.flags.is_empty();
+    let probed = !caps.flags.is_empty();
+    if windows {
+        // NInfer's Windows help still lists Linux-only switches (for example `--devices`).
+        // Do not advertise them to device binding, the parameter catalogue or the copied command.
+        caps.flags.retain(|flag| !descriptions.get(flag).is_some_and(|desc| desc.contains("(Linux)")));
+    }
+    caps.probed = probed;
 
     if let Some(values) = parse_option_words(lines.iter().copied(), "--vision-residency", '|') {
         caps.vision_residency = values;
@@ -271,7 +281,8 @@ fn modified_ns(meta: &std::fs::Metadata) -> u64 {
 fn cache_path(root: &Path, exe: &Path) -> PathBuf {
     let name: String = exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let name: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' }).collect();
-    root.join(format!("plinth-ninfer-help-{name}.json"))
+    // v2 is the platform-aware capability format: Windows drops flags the help marks Linux-only.
+    root.join(format!("plinth-ninfer-help-v2-{name}.json"))
 }
 
 fn cache() -> &'static Mutex<HashMap<Key, Capabilities>> {
@@ -522,6 +533,25 @@ mod tests {
         assert_eq!(caps.vision_residency_options(), ["resident", "overlay", "cpu"]);
         assert_eq!(caps.cache_policy_options(), ["default", "rolling"]);
         assert_eq!(caps.reasoning_effort_options(), ["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
+    }
+
+    #[test]
+    fn windows_help_does_not_advertise_linux_only_device_list() {
+        let help = concat!(
+            "usage: ninfer-serve <model.ninfer> [options]\n\n",
+            "  --device N                    CUDA device index (default 0)\n",
+            "  --devices A,B,...             one pipeline stage per listed device, 2..8\n",
+            "                                (Linux); excludes --device\n",
+        );
+        let unix = parse_help_for(help, false);
+        assert!(unix.probed);
+        assert!(unix.has("--device"));
+        assert!(unix.has("--devices"));
+
+        let windows = parse_help_for(help, true);
+        assert!(windows.probed);
+        assert!(windows.has("--device"));
+        assert!(!windows.has("--devices"));
     }
 
     #[test]

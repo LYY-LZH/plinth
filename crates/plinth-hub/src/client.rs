@@ -484,7 +484,9 @@ impl crate::registry::RepoApi for HfClient {
     }
 
     fn search<'a>(&'a self, query: &'a str, limit: usize) -> crate::registry::BoxFuture<'a, Result<Vec<crate::discovery::ModelHit>>> {
-        Box::pin(async move { crate::discovery::search_models(self, query, limit).await })
+        // The CLI's generic search stays GGUF-only; the desktop searches both formats explicitly
+        // through `discovery::search_models`, where NInfer results belong beside GGUF results.
+        Box::pin(async move { crate::discovery::search_gguf(self, query, limit).await })
     }
 
     fn resolve_revision<'a>(&'a self, repo: &'a str, rev: &'a str) -> crate::registry::BoxFuture<'a, Result<Option<String>>> {

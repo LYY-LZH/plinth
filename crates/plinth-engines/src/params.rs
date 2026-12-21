@@ -273,13 +273,12 @@ fn apply_ninfer_caps(v: &mut [ParamSpec], facts: &Facts) {
             _ => None,
         };
         if let Some(flag) = flag {
-            if !caps.probed {
+            if !caps.has(flag) {
                 p.supported = false;
-                p.why_not = "build_capabilities_unknown";
-                p.default = Value::Null;
-            } else if !caps.has(flag) {
-                p.supported = false;
-                p.why_not = "engine_has_no_option";
+                // A build that answered --help explicitly lacks this flag. An unprobed build only
+                // falls back to the baseline flags, so a missing newer flag is missing evidence,
+                // not proof that the option does not exist.
+                p.why_not = if caps.probed { "engine_has_no_option" } else { "build_capabilities_unknown" };
                 p.default = Value::Null;
             }
         }
@@ -352,9 +351,12 @@ pub fn facts_for(engine: EngineId, lib: &crate::library::Library, model: Option<
         (EngineId::Basalt, Some(m)) => crate::basalt::kv_facts_of(lib, m),
         (EngineId::Ninfer, m) => {
             let installed = crate::engine_build::installed_builds(lib, EngineId::Ninfer);
-            let selected = build
-                .and_then(|wanted| installed.iter().find(|b| b.build.version == wanted.version && b.build.backend == wanted.backend).cloned())
-                .or_else(|| installed.into_iter().next());
+            // An explicit build choice must not silently fall back to whichever build is active:
+            // a miss is unknown capabilities, while omitting the build uses the active installed one.
+            let selected = match build {
+                Some(wanted) => installed.into_iter().find(|b| b.build.version == wanted.version && b.build.backend == wanted.backend),
+                None => installed.into_iter().next(),
+            };
             let caps = selected.map(|b| crate::ninfer::discover_for_build(&b, false)).unwrap_or_default();
             let (has_vision, has_mtp) = m.map(crate::ninfer::model_components).unwrap_or((false, false));
             Facts { ninfer: Some(kvsupport::NinferFacts { caps, has_vision, has_mtp }), ..Default::default() }
@@ -636,10 +638,30 @@ mod tests {
         let selected = catalog_with(EngineId::Ninfer, false, &facts);
         assert!(of(&selected, "tuning.ninfer_disk_kv_path").supported);
 
+        // Selecting the second of two installed builds is explicit; the active pointer is the
+        // selection used when no build is named.
+        crate::active::write(lib, EngineId::Ninfer, &second.build.dir_name(), None, "test selection").unwrap();
+        let active = facts_for(EngineId::Ninfer, lib, None, None);
+        assert!(active.ninfer.as_ref().unwrap().caps.has("--disk-kv-path"));
+        assert!(!active.ninfer.as_ref().unwrap().caps.has("--device"));
+
+        // A probe that answered without the option is a definite "no option", unlike a cache miss.
+        let probed = catalog_with(EngineId::Ninfer, false, &facts_for(EngineId::Ninfer, lib, None, Some(&first.build)));
+        let absent = of(&probed, "tuning.ninfer_disk_kv_path");
+        assert!(!absent.supported);
+        assert_eq!(absent.why_not, "engine_has_no_option");
+
         let facts = facts_for(EngineId::Ninfer, lib, None, Some(&missing.build));
         assert!(!facts.ninfer.as_ref().unwrap().caps.probed, "a miss must stay unknown");
         let unknown = catalog_with(EngineId::Ninfer, false, &facts);
-        assert_eq!(of(&unknown, "context").why_not, "build_capabilities_unknown");
-        assert_eq!(of(&unknown, "tuning.ninfer_vision").why_not, "build_capabilities_unknown");
+        // Baseline parameters stay available for manual use while the build has no probe evidence.
+        assert!(of(&unknown, "context").supported, "a catalog cache miss must not disable manual parameters");
+        assert_eq!(of(&unknown, "context").why_not, "");
+        assert!(of(&unknown, "tuning.ninfer_vision").supported);
+        assert_eq!(of(&unknown, "tuning.ninfer_vision").why_not, "");
+        // A newer option absent from the baseline reports missing evidence, not a definite refusal.
+        let newer = of(&unknown, "tuning.ninfer_disk_kv_path");
+        assert!(!newer.supported);
+        assert_eq!(newer.why_not, "build_capabilities_unknown");
     }
 }

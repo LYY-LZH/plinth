@@ -13,7 +13,7 @@ import { H, ask, exactIdOf, fitNow, fitText, rawDetails, extraRows, ensureModels
 import { kvOptions as kvOptionsOf, basaltPreview, engineKvWord, notesHtml, kvAccepted, kvAcceptedOptions } from '../kv.js';
 import { api } from '../api.js';
 import { t, th, ta, raw } from '../i18n.js';
-import { ninferDeviceBinding, ninferRingEnv, shellEnvPrefix } from '../ninfercmd.js';
+import { buildQueryValue, ninferDeviceBinding, ninferRingEnv, shellEnvPrefix } from '../ninfercmd.js';
 
 const el = () => $('[data-view=params]');
 const ID_RE = /^#\/models\/params\/(.+)$/;
@@ -33,6 +33,7 @@ const T = {
 const nativeStrata = () => T.engine === 'strata' && /\.strata$/i.test(T.file || '');
 const PACK_ENGINE = { strata: 'strata', basalt: 'basalt', ninfer: 'ninfer' };
 const packEngineOf = (file) => PACK_ENGINE[/\.(strata|basalt|ninfer)$/i.exec(String(file || ''))?.[1]?.toLowerCase()] || '';
+const onWindows = () => /windows/i.test(String(S.hw?.os || (typeof navigator !== 'undefined' ? navigator.platform : '') || ''));
 const tuningSupport = () => TUNING_OF[!nativeStrata() || T.engine !== 'strata' ? T.engine : 'strata_native'] || {};
 
 // The saved launch file and the engine chosen for this exact model row can disagree (the selection moved on while the
@@ -167,7 +168,13 @@ const catOk = (key) => {
 };
 const catWhy = (key) => {
   const p = specOf(key);
-  return p && !p.supported ? t(p.why_not === 'format_only' ? 'params.why_format_only' : 'params.why_no_option') : '';
+  if (!p || p.supported) return '';
+  const why = p.why_not === 'format_only'
+    ? 'params.why_format_only'
+    : p.why_not === 'build_capabilities_unknown'
+      ? 'params.why_capabilities_unknown'
+      : 'params.why_no_option';
+  return t(why);
 };
 const specWhy = (key, fallback) => {
   const p = specOf(key);
@@ -502,7 +509,20 @@ async function loadCatalog() {
   T.owned = [];
   const model = T.id, generation = stateGeneration;
   try {
-    const r = await ask('GET', '/params/catalog', null, `engine=${encodeURIComponent(T.engine)}&native=${nativeStrata() ? 'true' : 'false'}&model=${encodeURIComponent(T.id)}`);
+    // Pass the explicit build selected for this launch through to the catalog so its cached
+    // capabilities decide the controls. A running (or pinned) instance may use another build
+    // than the active one; when nothing is pinned the backend uses the active build.
+    const inst = instOf();
+    let build = '';
+    if (inst?.state === 'running' && inst.repo === T.repo && inst.file === T.file) {
+      const running = H.running?.engine === T.engine ? H.running : (await ask('GET', '/running').catch(() => null))?.running;
+      if (running?.engine === T.engine) build = buildQueryValue(running.build);
+    }
+    if (!build && S.current?.repo === T.repo && (!S.current?.file || S.current.file === T.file)) {
+      build = buildQueryValue(S.current.build);
+    }
+    const q = `engine=${encodeURIComponent(T.engine)}&native=${nativeStrata() ? 'true' : 'false'}&model=${encodeURIComponent(T.id)}${build ? `&build=${encodeURIComponent(build)}` : ''}`;
+    const r = await ask('GET', '/params/catalog', null, q);
     if (model !== T.id || generation !== stateGeneration) return;
     T.owned = r?.owned_flags || [];
     T.catalog = r?.params || [];
@@ -926,7 +946,7 @@ function ninferPreview(v, name, extra, quote) {
   const window = Math.max(1024, num(v.ninfer_kv_ring_window, numericKv != null ? numericKv : Math.min(ctx, 16384)));
   const retrieve = String(v.ninfer_kv_ring_retrieve ?? '').trim() === '' ? null : num(v.ninfer_kv_ring_retrieve, 0);
   const env = [...binding.env, ...ninferRingEnv(caps, ringActive, window, retrieve)];
-  const windows = /windows/i.test(String(S.hw?.os || (typeof navigator !== 'undefined' ? navigator.platform : '') || ''));
+  const windows = onWindows();
   return shellEnvPrefix(env, windows) + a.join(' ');
 }
 
@@ -1309,6 +1329,7 @@ export async function render() {
         <header><h2 class="t-card" id="h-cmd">${t('tuning.launch_command')}</h2><button class="btn btn-pebble sm" data-action="params-copy">${ico('copy', true)}<span>${t('common.copy')}</span></button></header>
         <pre class="code" tabindex="0" aria-label="${ta('tuning.launch_command')}">${esc(argv())}</pre>
         <p class="t-meta pin-end">${t('params.command_note')}</p>
+        ${T.engine === 'ninfer' && onWindows() ? `<p class="t-meta" id="params-cmd-shell">${t('params.ninfer_command_shell')}</p>` : ''}
         ${T.engine === 'polystrata' ? `<p class="t-meta" id="params-cards-note">${t('params.polystrata_cards_note')}</p>` : ''}
         ${visionConfig()}
         ${fv ? `<p class="t-meta" id="est-engine">${ico(fv.confirmed ? 'success' : 'warning', true)}${th('tuning.engines_own_verdict', { text: fv.text })}${fv.estimated ? t('common.estimate') : ''}</p>${rawDetails('est-raw', fv.raw)}` : ''}
