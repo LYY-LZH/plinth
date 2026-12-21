@@ -501,7 +501,14 @@ fn stop_before_start(switching: bool, adopted_pending: bool) -> bool {
 pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &str, engine: &str, preset: Value, profile: Option<String>, approved: Option<plinth_engines::types::InputIdentity>, revision: Option<&str>, library_id: Option<&str>) -> Result<(), UiErr> {
     // Every model start/switch shares the single switch gate; the body below assumes it is held.
     let _gate = app.switch_gate.lock().await;
-    start_resolved_locked(app, handle, repo, file, engine, preset, profile, approved, revision, library_id, false, None).await
+    start_resolved_locked(app, handle, repo, file, engine, preset, profile, approved, revision, library_id, false, None, None).await
+}
+
+/// [`start_instance_approved`] with the explicit build chosen on Prepare (or none for the active build).
+#[allow(clippy::too_many_arguments)]
+pub async fn start_instance_approved_with_build(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &str, engine: &str, preset: Value, profile: Option<String>, approved: Option<plinth_engines::types::InputIdentity>, revision: Option<&str>, library_id: Option<&str>, build: Option<&plinth_engines::types::BuildRef>) -> Result<(), UiErr> {
+    let _gate = app.switch_gate.lock().await;
+    start_resolved_locked(app, handle, repo, file, engine, preset, profile, approved, revision, library_id, false, None, build).await
 }
 
 /// [`start_instance_approved`] held to the exact shard paths, sizes and SHA-256 digests an
@@ -510,7 +517,7 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
 #[allow(clippy::too_many_arguments)]
 pub async fn start_instance_approved_checked(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &str, engine: &str, preset: Value, profile: Option<String>, approved: Option<plinth_engines::types::InputIdentity>, revision: Option<&str>, library_id: Option<&str>, approved_shards: Option<&[Value]>) -> Result<(), UiErr> {
     let _gate = app.switch_gate.lock().await;
-    start_resolved_locked(app, handle, repo, file, engine, preset, profile, approved, revision, library_id, false, approved_shards).await
+    start_resolved_locked(app, handle, repo, file, engine, preset, profile, approved, revision, library_id, false, approved_shards, None).await
 }
 
 fn parse_approved_shards(approved: &[Value]) -> Option<Vec<plinth_engines::types::ApprovedShard>> {
@@ -547,7 +554,7 @@ pub(super) fn launch_model_id(root: &Path, path: &Path, revision: Option<&str>, 
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &str, engine: &str, preset: Value, profile: Option<String>, approved: Option<plinth_engines::types::InputIdentity>, revision: Option<&str>, library_id: Option<&str>, switching: bool, approved_shards: Option<&[Value]>) -> Result<(), UiErr> {
+async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &str, engine: &str, preset: Value, profile: Option<String>, approved: Option<plinth_engines::types::InputIdentity>, revision: Option<&str>, library_id: Option<&str>, switching: bool, approved_shards: Option<&[Value]>, build: Option<&plinth_engines::types::BuildRef>) -> Result<(), UiErr> {
     let adopted_pending = active_adopted_run(app).await.is_some();
     let stop_first = stop_before_start(switching, adopted_pending);
     let fail_with = |u: UiErr, offer: Option<FallbackOffer>| -> UiErr {
@@ -640,7 +647,8 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
         let wanted_for_ready = wanted.clone();
         let model_for_ready = model_id.clone();
         let facts = engine_facts(&*app.hardware().await);
-        let pre = tokio::task::spawn_blocking(move || qeng::ready_or_explain_for_model(&a2, &r2, id, &p2, model_for_ready.as_deref(), &facts, wanted_for_ready.as_deref()).and_then(|w| qeng::make(&a2, &r2, id).map(|a| (w, a))))
+        let build = build.cloned();
+        let pre = tokio::task::spawn_blocking(move || qeng::ready_or_explain_for_model_with_build(&a2, &r2, id, &p2, model_for_ready.as_deref(), build.as_ref(), &facts, wanted_for_ready.as_deref()).and_then(|w| qeng::make(&a2, &r2, id).map(|a| (w, a))))
             .await
             .map_err(|e| UiErr::new(Coded::new(Code::InternalError).with("detail", e.to_string()), &[]))
             .map_err(fail)?
@@ -759,12 +767,21 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
         if opts.tuning.drafting == Some(plinth_engines::Drafting::Off) {
             opts.mtp = false;
         }
+        if let Some(want) = build {
+            if plinth_engines::engine_build::selected_build(&lib, adapter_dyn.id(), Some(want)).is_none() {
+                return Err(fail(ui(Code::NoBuild, &[("engine", json!(eng_label))], &[])));
+            }
+            opts.build = Some(want.clone());
+        }
         Ok((preset_id, opts, profile_used))
     };
     let initial = resolve_options()?;
     let (preset_id, mut opts, profile_used) = initial.clone();
     if let Some(id) = model_id.as_deref() {
         last_good::apply_once(app, &lib, id, adapter_dyn.id(), preset_id, profile_used.as_deref(), &mut opts).map_err(fail)?;
+    }
+    if let Some(want) = build {
+        opts.build = Some(want.clone());
     }
     // The actual resolved PLE table (saved choice, profile or launch file) is part of the approval identity: check it now,
     // before an existing model is stopped, and let the host check it again under its locks before the process starts.
@@ -1639,11 +1656,11 @@ pub async fn switch_instance(
         Err(_) => return Err(busy(&name)),
         Ok(SwitchAction::StopThenStart) => {
             app.log(handle, "info", "engines", format!("Checking {repo} ({file}) before switching from {name}"));
-            return start_resolved_locked(app, handle, repo, file, engine, preset, profile, None, revision, library_id, true, None).await;
+            return start_resolved_locked(app, handle, repo, file, engine, preset, profile, None, revision, library_id, true, None, None).await;
         }
         Ok(SwitchAction::Start) => {}
     }
-    start_resolved_locked(app, handle, repo, file, engine, preset, profile, None, revision, library_id, false, None).await
+    start_resolved_locked(app, handle, repo, file, engine, preset, profile, None, revision, library_id, false, None, None).await
 }
 
 /// Quit: stop the engine and close the gateway before the process goes.

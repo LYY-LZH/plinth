@@ -145,6 +145,7 @@ pub fn info(app: &App, root: &Path, facts: &HardwareFacts, id: EngineId) -> Valu
     }).collect();
     found.extend(rejected.into_iter().filter(|r| !r.root.starts_with(root) && !already_imported_from(&installed, r)).map(|r| super::engine::rejected_json(&r)));
     let lib = EngLibrary::new(root);
+    let builds_json: Vec<Value> = installed.iter().map(selected_build_entry_json).collect();
     // A shared control bundle alone is not a downloadable engine (#307).
     let plan = if id == EngineId::Ninfer {
         install_plan_for(&lib, id, facts).ok()
@@ -167,6 +168,7 @@ pub fn info(app: &App, root: &Path, facts: &HardwareFacts, id: EngineId) -> Valu
     json!({
         "id": id.as_str(), "name": name, "role": role, "note": note,
         "build": installed.first().map(|b| format!("{} {} · {}", name, b.build.version, b.build.backend.label())).unwrap_or_default(),
+        "builds": builds_json,
         "size_mb": missing / 1_000_000, "needs_convert": id != EngineId::Polystrata, "installed": !installed.is_empty(),
         "draft_vocab": draft_vocab,
         "ram": ram_json(id, ram_now(id)),
@@ -467,6 +469,25 @@ fn installed_for(a: &dyn EngineAdapter, facts: &HardwareFacts) -> Vec<InstalledB
     a.installed().into_iter().filter(|b| wanted.is_none() || install::usable_build(a.id(), facts, b.build.backend)).collect()
 }
 
+fn selected_build_entry_json(b: &InstalledBuild) -> Value {
+    json!({
+        "engine": b.build.engine.as_str(), "version": b.build.version, "backend": b.build.backend.as_str(),
+        "value": b.build.dir_name(), "root": b.root.to_string_lossy(), "server_exe": b.server_exe.to_string_lossy(),
+    })
+}
+
+/// One selection rule for plan, conversion, start and engine_list: explicit choices and active.json
+/// are followed exactly; a missing explicit build or a broken active pointer never falls back to
+/// another installed build. Only a library with no active pointer keeps the first-installed default.
+fn selected_installed(lib: &EngLibrary, id: EngineId, selected: Option<&plinth_engines::BuildRef>) -> Result<Option<InstalledBuild>, UiErr> {
+    let pointer_exists = lib.engines_dir(id).join("active.json").exists();
+    let chosen = plinth_engines::engine_build::selected_build(lib, id, selected);
+    if chosen.is_none() && (selected.is_some() || pointer_exists) {
+        return Err(ui(Code::NoBuild, &[("engine", json!(label(id)))], &[]));
+    }
+    Ok(chosen)
+}
+
 /// Whether this folder is the source of a build that is installed right now and has not changed since the import. Such a
 /// folder is not "found, not yet usable" any more: it was checked and imported, and the explicit check of issue #281 must
 /// not be offered for it a second time.
@@ -543,11 +564,18 @@ pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, fa
 
 /// [`plan_blocking`] with the logical library row id, so the selected PLE table is resolved for a source alias too.
 pub fn plan_blocking_for_model(app: &App, root: &Path, id: EngineId, model_path: &Path, model_id: Option<&str>, facts: &HardwareFacts, free: Option<u64>, sink: &dyn Progress) -> Result<QPlan, UiErr> {
+    plan_blocking_for_model_with_build(app, root, id, model_path, model_id, None, facts, free, sink)
+}
+
+/// [`plan_blocking_for_model`] with the explicit build selected in Prepare, or the active pointer when none.
+pub fn plan_blocking_for_model_with_build(app: &App, root: &Path, id: EngineId, model_path: &Path, model_id: Option<&str>, build: Option<&plinth_engines::BuildRef>, facts: &HardwareFacts, free: Option<u64>, sink: &dyn Progress) -> Result<QPlan, UiErr> {
     let a = make(app, root, id)?;
     let lib = EngLibrary::new(root);
+    let chosen = selected_installed(&lib, id, build)?;
     // Resolve the explicit PLE choice before opening the model: for a Strata GGUF with a proven missing last PLE
     // piece the model opens through that choice, and the choice is part of the approval identity below.
-    let ple_opts = ple_options_with_model(&lib, root, model_path, model_id, a.side_inputs())?;
+    let mut ple_opts = ple_options_with_model(&lib, root, model_path, model_id, a.side_inputs())?;
+    ple_opts.build = chosen.as_ref().map(|b| b.build.clone());
     let model = model_files_for_launch(model_path, id, ple_opts.ple_gguf.as_deref())?;
     let strata_native = model_path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("strata"));
     let sup = a.probe_model(&model, facts);
@@ -604,7 +632,10 @@ pub fn plan_blocking_for_model(app: &App, root: &Path, id: EngineId, model_path:
         (None, false) => Value::Null,
     };
     let ip = install_plan_for(&lib, id, facts).map_err(|e| errors::from_engines(&e))?;
-    let installed = installed_for(a.as_ref(), facts);
+    let installed: Vec<InstalledBuild> = match &chosen {
+        Some(b) => vec![b.clone()],
+        None => installed_for(a.as_ref(), facts),
+    };
     let found = if installed.is_empty() { existing_builds(a.as_ref(), root, facts) } else { vec![] };
     let linkable = !found.is_empty();
     if id == EngineId::Ninfer && installed.is_empty() {
@@ -696,6 +727,7 @@ pub fn plan_blocking_for_model(app: &App, root: &Path, id: EngineId, model_path:
             "parts": ip.items.iter().map(|i| json!({ "name": i.name, "label": i.label, "bytes": i.assets.iter().map(|x| x.size).sum::<u64>(), "present": i.present })).collect::<Vec<_>>(),
             "note": ip.note,
         },
+        "selected_build": chosen.as_ref().map(selected_build_entry_json),
         "derived": derived_json, "write_gb": gb(write_bytes), "write_exact": exact, "model_gb": gb(model.total_bytes), "native": strata_native,
         // The native Basalt pack as a model of its own, offered next to this plan (never used in its place): the route to get it, the
         // exact bytes and the confirm block, the library entry it becomes, and whether the selected GGUF is proven to be the same
@@ -732,10 +764,15 @@ fn pct_of(e: &ProgressEvent) -> f64 {
 }
 
 /// Make sure a build is in the library: already there, hardlinked from an existing one, or downloaded (pinned and hash-checked).
-fn ensure_installed(app: &Arc<App>, h: &AppHandle, root: &Path, id: EngineId, facts: &HardwareFacts, approved_bytes: u64, sink: &dyn Progress) -> Result<InstalledBuild, plinth_engines::Error> {
+fn ensure_installed(app: &Arc<App>, h: &AppHandle, root: &Path, id: EngineId, facts: &HardwareFacts, approved_bytes: u64, selected: Option<&plinth_engines::BuildRef>, sink: &dyn Progress) -> Result<InstalledBuild, plinth_engines::Error> {
     let a = make(app, root, id).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
-    if let Some(b) = installed_for(a.as_ref(), facts).into_iter().next() {
+    let lib = EngLibrary::new(root);
+    let pointer_exists = lib.engines_dir(id).join("active.json").exists();
+    if let Some(b) = plinth_engines::engine_build::selected_build(&lib, id, selected) {
         return Ok(b);
+    }
+    if selected.is_some() || pointer_exists {
+        return Err(plinth_engines::Error::NoBuild { engine: label(id).into() });
     }
     if id == EngineId::Ninfer {
         if let Some(f) = existing_builds(a.as_ref(), root, facts).into_iter().next() {
@@ -821,6 +858,11 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
     ev(&h, &task, "check", "running", json!({ "message": m(Code::PrepChecking) }));
     let hw = app.refresh_hardware().await;
     let facts = engine_facts(&hw);
+    let selected_build: Option<plinth_engines::BuildRef> = if plan.json["selected_build"].is_null() {
+        None
+    } else {
+        serde_json::from_value(plan.json["selected_build"].clone()).ok()
+    };
     let confirmed_download = plan.json["confirm"]["download_bytes"].as_u64().unwrap_or(0);
     let confirmed_write = plan.json["confirm"]["write_bytes"].as_u64().unwrap_or(0);
     let write_cap = approved_write_cap(&plan.json);
@@ -897,6 +939,7 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
     let ins = {
         let (a2, h2, r2, t2, c2) = (app.clone(), h.clone(), root.clone(), task.clone(), ctl.clone());
         let facts = facts.clone();
+        let selected = selected_build.clone();
         tokio::task::spawn_blocking(move || {
             let (h3, t3) = (h2.clone(), t2.clone());
             let sink = Sink {
@@ -905,7 +948,7 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
                     ev(&h3, &t3, "download", "running", json!({ "message": mp(Code::QengInstalling, &[("name", json!(name)), ("detail", json!(e.message.clone().unwrap_or_else(|| e.task.clone())))]), "file": e.task, "bytes_done": e.done_bytes, "bytes_total": e.total_bytes, "pct": pct_of(e) }));
                 },
             };
-            ensure_installed(&a2, &h2, &r2, id, &facts, confirmed_download, &sink)
+            ensure_installed(&a2, &h2, &r2, id, &facts, confirmed_download, selected.as_ref(), &sink)
         })
         .await
     };
@@ -939,7 +982,8 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
     ev(&h, &task, "convert", "running", json!({ "message": m(Code::QengConvertPreparing), "pct": 0.0 }));
     let planned = {
         let (a2, r2, m2, f2, free, mid) = (app.clone(), root.clone(), model_path.clone(), facts.clone(), super::hw::free_bytes_for(&hw, &root), model_id.clone());
-        tokio::task::spawn_blocking(move || plan_blocking_for_model(&a2, &r2, id, &m2, mid.as_deref(), &f2, free, &plinth_engines::NoProgress)).await
+        let selected = selected_build.clone();
+        tokio::task::spawn_blocking(move || plan_blocking_for_model_with_build(&a2, &r2, id, &m2, mid.as_deref(), selected.as_ref(), &f2, free, &plinth_engines::NoProgress)).await
     };
     let qp = match planned {
         Ok(Ok(q)) => q,
@@ -977,6 +1021,7 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
         );
     }
     let (a2, r2, m2, c2, h2, t2, approved2, mid) = (app.clone(), root.clone(), model_path.clone(), ctl.clone(), h.clone(), task.clone(), approved.clone(), model_id.clone());
+    let selected = selected_build.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<bool, plinth_engines::Error> {
         let sink = Sink {
             ctl: c2,
@@ -984,7 +1029,7 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
                 ev(&h2, &t2, "convert", "running", json!({ "message": e.message.clone().unwrap_or_else(|| e.task.clone()), "file": e.task, "bytes_done": e.done_bytes, "bytes_total": e.total_bytes, "pct": pct_of(e) }));
             },
         };
-        prepare_step_for_model(&a2, &r2, id, &m2, mid.as_deref(), &facts, &approved2, write_cap, &sink)
+        prepare_step_for_model_with_build(&a2, &r2, id, &m2, mid.as_deref(), selected.as_ref(), &facts, &approved2, write_cap, &sink)
     })
     .await;
     match res {
@@ -1024,7 +1069,7 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
             None => (plan.file_label.as_str(), legacy_library_id.as_deref()),
         };
         let preset = super::settings::saved_preset(&app, &plan.repo, file);
-        match super::engine::start_instance_approved(&app, &h, &plan.repo, file, id.as_str(), preset, None, Some(approved.clone()), revision, library_id).await {
+        match super::engine::start_instance_approved_with_build(&app, &h, &plan.repo, file, id.as_str(), preset, None, Some(approved.clone()), revision, library_id, selected_build.as_ref()).await {
             Ok(()) => ev(&h, &task, "launch", "done", json!({ "message": m(Code::PrepReady), "finished": true })),
             Err(u) => ev_err(&h, &task, "launch", &u),
         }
@@ -1094,9 +1139,31 @@ pub(crate) fn prepare_step_for_model(
     write_cap: u64,
     sink: &dyn Progress,
 ) -> Result<bool, plinth_engines::Error> {
+    prepare_step_for_model_with_build(app, root, id, model_path, model_id, None, facts, approved, write_cap, sink)
+}
+
+pub(crate) fn prepare_step_for_model_with_build(
+    app: &Arc<App>,
+    root: &Path,
+    id: EngineId,
+    model_path: &Path,
+    model_id: Option<&str>,
+    build: Option<&plinth_engines::BuildRef>,
+    facts: &HardwareFacts,
+    approved: &plinth_engines::types::InputIdentity,
+    write_cap: u64,
+    sink: &dyn Progress,
+) -> Result<bool, plinth_engines::Error> {
     let a = make(app, root, id).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
-    let ple_opts = ple_options_with_model(&EngLibrary::new(root), root, model_path, model_id, a.side_inputs())
+    let lib = EngLibrary::new(root);
+    let pointer_exists = lib.engines_dir(id).join("active.json").exists();
+    let chosen = plinth_engines::engine_build::selected_build(&lib, id, build);
+    if chosen.is_none() && (build.is_some() || pointer_exists) {
+        return Err(plinth_engines::Error::NoBuild { engine: label(id).into() });
+    }
+    let mut ple_opts = ple_options_with_model(&lib, root, model_path, model_id, a.side_inputs())
         .map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
+    ple_opts.build = chosen.as_ref().map(|b| b.build.clone());
     let model = model_files_for_launch(model_path, id, ple_opts.ple_gguf.as_deref()).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
     let plan = a.plan_for_hardware(&model, &ple_opts, facts)?;
     // The files must be the ones the user approved, by content. A file Plinth holds no digest for (it changed since it was read) is
@@ -1127,17 +1194,22 @@ fn end_cancelled(app: &Arc<App>, h: &AppHandle, root: &Path, task: &str, step: &
 
 /// The plan for installing only the engine (the "install engine" button). Blocking.
 pub fn install_plan_blocking(app: &App, root: &Path, id: EngineId, facts: &HardwareFacts, free: Option<u64>) -> Result<Value, UiErr> {
-    engine_plan(app, root, id, facts, free, true)
+    engine_plan(app, root, id, facts, free, true, None)
 }
 
 /// Downloading a native pack without starting it must not require an installable engine.
-pub(super) fn native_install_estimate_blocking(app: &App, root: &Path, id: EngineId, facts: &HardwareFacts, free: Option<u64>) -> Result<Value, UiErr> {
-    engine_plan(app, root, id, facts, free, false)
+pub(super) fn native_install_estimate_blocking(app: &App, root: &Path, id: EngineId, facts: &HardwareFacts, free: Option<u64>, selected: Option<&plinth_engines::BuildRef>) -> Result<Value, UiErr> {
+    engine_plan(app, root, id, facts, free, false, selected)
 }
 
-fn engine_plan(app: &App, root: &Path, id: EngineId, facts: &HardwareFacts, free: Option<u64>, standalone: bool) -> Result<Value, UiErr> {
+fn engine_plan(app: &App, root: &Path, id: EngineId, facts: &HardwareFacts, free: Option<u64>, standalone: bool, selected: Option<&plinth_engines::BuildRef>) -> Result<Value, UiErr> {
     let a = make(app, root, id)?;
-    let installed = installed_for(a.as_ref(), facts);
+    let lib = EngLibrary::new(root);
+    let chosen = selected_installed(&lib, id, selected)?;
+    let installed: Vec<InstalledBuild> = match &chosen {
+        Some(b) => vec![b.clone()],
+        None => installed_for(a.as_ref(), facts),
+    };
     let found = if installed.is_empty() { existing_builds(a.as_ref(), root, facts) } else { vec![] };
     let needs_download = installed.is_empty() && found.is_empty();
     if id == EngineId::Ninfer && standalone {
@@ -1146,13 +1218,10 @@ fn engine_plan(app: &App, root: &Path, id: EngineId, facts: &HardwareFacts, free
     if standalone && needs_download {
         install::download_build(a.as_ref(), facts).map_err(|e| errors::from_engines(&e))?;
     }
-    let ip = install_plan_for(&EngLibrary::new(root), id, facts).map_err(|e| errors::from_engines(&e))?;
+    let ip = install_plan_for(&lib, id, facts).map_err(|e| errors::from_engines(&e))?;
     let dl = if needs_download { ip.download_bytes() } else { 0 };
     let big = Big { download_bytes: dl, write_bytes: 0, target: root.to_path_buf(), ledger_root: root.to_path_buf(), free_bytes: free };
-    let selected_build = installed.first().map(|b| json!({
-        "engine": b.build.engine.as_str(), "version": b.build.version, "backend": b.build.backend.as_str(),
-        "root": b.root.to_string_lossy(), "server_exe": b.server_exe.to_string_lossy(),
-    }));
+    let selected_build = installed.first().map(selected_build_entry_json);
     let launch_ready = !installed.is_empty();
     let preparable = launch_ready || !found.is_empty() || id != EngineId::Ninfer;
     Ok(json!({
@@ -1199,7 +1268,7 @@ pub async fn install_run(app: Arc<App>, h: AppHandle, task: String, root: PathBu
                     eev(&h3, &t3, "running", json!({ "message": mp(Code::QengInstalling, &[("name", json!(name)), ("detail", json!(e.message.clone().unwrap_or_else(|| e.task.clone())))]), "file": e.task, "bytes_done": e.done_bytes, "bytes_total": e.total_bytes, "pct": pct_of(e) }));
                 },
             };
-            ensure_installed(&a2, &h2, &r2, id, &facts, approved_bytes, &sink)
+            ensure_installed(&a2, &h2, &r2, id, &facts, approved_bytes, None, &sink)
         })
         .await
     };
@@ -1241,10 +1310,17 @@ pub fn ready_or_explain_for_profile(app: &App, root: &Path, id: EngineId, model_
 /// Readiness for a start whose logical library row id is already resolved, so the selected row's PLE table is
 /// resolved even when the physical first shard is a verified source alias that no sidecar row names directly.
 pub fn ready_or_explain_for_model(app: &App, root: &Path, id: EngineId, model_path: &Path, model_id: Option<&str>, facts: &HardwareFacts, profile: Option<&str>) -> Result<Vec<String>, UiErr> {
+    ready_or_explain_for_model_with_build(app, root, id, model_path, model_id, None, facts, profile)
+}
+
+pub fn ready_or_explain_for_model_with_build(app: &App, root: &Path, id: EngineId, model_path: &Path, model_id: Option<&str>, build: Option<&plinth_engines::BuildRef>, facts: &HardwareFacts, profile: Option<&str>) -> Result<Vec<String>, UiErr> {
     let a = make(app, root, id)?;
-    let ple_opts = ple_options_for_profile_with_model(&EngLibrary::new(root), root, model_path, model_id, a.side_inputs(), profile)?;
+    let lib = EngLibrary::new(root);
+    let chosen = selected_installed(&lib, id, build)?;
+    let mut ple_opts = ple_options_for_profile_with_model(&lib, root, model_path, model_id, a.side_inputs(), profile)?;
+    ple_opts.build = chosen.as_ref().map(|b| b.build.clone());
     let model = model_files_for_launch(model_path, id, ple_opts.ple_gguf.as_deref())?;
-    if a.installed().is_empty() {
+    if chosen.is_none() {
         if id == EngineId::Ninfer {
             return Err(ui(Code::QengNinferMissing, &[("engine", json!(label(id)))], &[errors::GO_ENGINES]));
         }
@@ -1337,7 +1413,7 @@ mod tests {
         let refusal = errors::from_engines(&install::download_build(a.as_ref(), &hw).unwrap_err());
         let preflight = install_plan_blocking(&app, d.path(), id, &hw, Some(0)).unwrap_err();
         assert_eq!(preflight.json(), refusal.json(), "even before disk checks, never offer only the control bundle");
-        assert!(native_install_estimate_blocking(&app, d.path(), id, &hw, None).is_ok(), "download-only native packs don't require an engine");
+        assert!(native_install_estimate_blocking(&app, d.path(), id, &hw, None, None).is_ok(), "download-only native packs don't require an engine");
         assert_eq!(refusal.coded.params["engine"], "Strata");
         assert!(!refusal.english().contains("Qwen4"));
         assert_eq!(refusal.next, [errors::OPEN_LOGS]);
@@ -1404,7 +1480,7 @@ fn an_installed_build_needs_no_downloadable_package_307() {
             }],
             ram_total_bytes: 32 << 30, ram_free_bytes: None,
         };
-        let empty = native_install_estimate_blocking(&app, &root, EngineId::Ninfer, &hw, None).unwrap();
+        let empty = native_install_estimate_blocking(&app, &root, EngineId::Ninfer, &hw, None, None).unwrap();
         assert_eq!(empty["installed"], json!(false), "{empty}");
         assert_eq!(empty["engine_missing"], json!(true), "{empty}");
         assert_eq!(empty["launch_ready"], json!(false), "{empty}");
@@ -1418,15 +1494,28 @@ fn an_installed_build_needs_no_downloadable_package_307() {
         ninfer_test_build(&root, "2025.2", backend);
         let lib = EngLibrary::new(&root);
         plinth_engines::active::write(&lib, EngineId::Ninfer, &older, None, "test selection").unwrap();
-        let selected = native_install_estimate_blocking(&app, &root, EngineId::Ninfer, &hw, None).unwrap();
+        let selected = native_install_estimate_blocking(&app, &root, EngineId::Ninfer, &hw, None, None).unwrap();
         assert_eq!(selected["installed"], json!(true), "{selected}");
         assert_eq!(selected["launch_ready"], json!(true), "{selected}");
         assert_eq!(selected["preparable"], json!(true), "{selected}");
         assert_eq!(selected["selected_build"]["version"], json!("2025.1"),
             "the active older build is the first installed build and stays selected through preparation: {selected}");
+        let explicit = plinth_engines::BuildRef { engine: EngineId::Ninfer, version: "2025.2".into(), backend };
+        let picked = native_install_estimate_blocking(&app, &root, EngineId::Ninfer, &hw, None, Some(&explicit)).unwrap();
+        assert_eq!(picked["selected_build"]["version"], json!("2025.2"), "an explicit non-active build is kept through preparation: {picked}");
+        assert_eq!(plinth_engines::active::read(&lib, EngineId::Ninfer).unwrap().active, older, "an explicit selection does not rewrite active.json");
+        let row = info(&app, &root, &hw, EngineId::Ninfer);
+        let listed: Vec<&str> = row["builds"].as_array().unwrap().iter().map(|b| b["version"].as_str().unwrap()).collect();
+        assert_eq!(listed, ["2025.1", "2025.2"], "the Prepare build list uses the installed builds with active first: {row}");
+        let missing = plinth_engines::BuildRef { engine: EngineId::Ninfer, version: "missing".into(), backend };
+        let err = native_install_estimate_blocking(&app, &root, EngineId::Ninfer, &hw, None, Some(&missing)).unwrap_err();
+        assert_eq!(err.coded.code, Code::NoBuild, "a missing explicit build is refused, never replaced by the first build");
+        plinth_engines::active::write(&lib, EngineId::Ninfer, "missing-active", None, "test broken pointer").unwrap();
+        let err = native_install_estimate_blocking(&app, &root, EngineId::Ninfer, &hw, None, None).unwrap_err();
+        assert_eq!(err.coded.code, Code::NoBuild, "a broken active pointer is not silently replaced by the first build");
+        plinth_engines::active::write(&lib, EngineId::Ninfer, &older, None, "restore").unwrap();
         let adapter = make(&app, &root, EngineId::Ninfer).unwrap();
         assert_eq!(installed_for(adapter.as_ref(), &hw).first().unwrap().build.version, "2025.1");
-        assert_eq!(plinth_engines::active::read(&lib, EngineId::Ninfer).unwrap().active, older);
     }
 
     // ---- a folder that is the source of an installed build is not offered for a second check ----

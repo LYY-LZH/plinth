@@ -617,12 +617,8 @@ impl EngineAdapter for NinferAdapter {
                 "NInfer launches a native .ninfer entry file. Choose the entry file and keep any continuation files beside it.".into(),
             ));
         }
-        let installed = self.installed();
-        let build = match &opts.build {
-            Some(want) => installed.into_iter().find(|b| &b.build == want),
-            None => installed.into_iter().next(),
-        }
-        .ok_or_else(|| Error::NoBuild { engine: "NInfer".into() })?;
+        let build = crate::engine_build::selected_build(&self.library, EngineId::Ninfer, opts.build.as_ref())
+            .ok_or_else(|| Error::NoBuild { engine: "NInfer".into() })?;
         let mut steps = vec![
             format!("Use the native NInfer model {} in place; nothing is copied or converted.", model.first().display()),
             format!("Start the existing NInfer executable ({}) from its own folder.", build.server_exe.display()),
@@ -723,7 +719,7 @@ impl EngineAdapter for NinferAdapter {
         let plan = self.gpu_plan(&prepared.build, &prepared.model, hw, &prepared.options);
         let mut probes = Vec::new();
         if !caps.probed {
-            probes.push("A real start asks this NInfer build with --help once to see which optional flags it has; this preview uses the baseline flags.".into());
+            probes.push("A real start asks this NInfer build with --help once to see which optional flags it has; explicit manual settings are passed as set and defaults use the baseline flags.".into());
         }
         LaunchPreview { spec, plan, probes }
     }
@@ -1071,6 +1067,21 @@ fn launch_plan_warnings(build: &InstalledBuild, opts: &LaunchOptions, has_vision
     let caps = discover_for_build(build, false);
     let t = &opts.tuning;
     let mut warnings = Vec::new();
+    if !caps.probed
+        && (t.ninfer_host_cache_mib.is_some()
+            || t.ninfer_kv_headroom_mib.is_some()
+            || t.ninfer_min_p.is_some()
+            || t.ninfer_greedy.is_some()
+            || t.ninfer_structured_output.is_some()
+            || t.ninfer_vision_max_merged.is_some()
+            || t.ninfer_media_cache_mib.is_some()
+            || t.ninfer_disk_kv_path.is_some()
+            || t.ninfer_kv_ring == Some(true)
+            || t.ninfer_kv_ring_window.is_some()
+            || t.ninfer_kv_ring_retrieve.is_some())
+    {
+        warnings.push("This NInfer build has not answered --help yet; explicit manual settings are passed as set and the engine decides whether it accepts them.".into());
+    }
     if matches!(t.devices, Some(Devices::Cpu)) {
         warnings.push("NInfer needs an NVIDIA GPU; the CPU device choice is ignored.".into());
     }

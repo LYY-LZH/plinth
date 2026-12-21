@@ -378,6 +378,43 @@ pub fn installed_builds(lib: &Library, engine: EngineId) -> Vec<InstalledBuild> 
     order_installed_builds(lib, engine, v)
 }
 
+/// Parse an explicit build selection (`<version>-<backend>`, `<version>:<backend>`, `<version>/<backend>`).
+/// This only names the identity; whether that build is installed is decided by [`selected_build`].
+pub fn parse_build_ref(engine: EngineId, text: &str) -> Option<BuildRef> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let parse_backend = |b: &str| serde_json::from_value::<Backend>(serde_json::Value::String(b.to_string())).ok();
+    let (version, backend) = if let Some(pair) = text.split_once(':').or_else(|| text.split_once('/')) {
+        pair
+    } else {
+        text.rsplit_once('-')?
+    };
+    let backend = parse_backend(backend)?;
+    if version.trim().is_empty() {
+        return None;
+    }
+    Some(BuildRef { engine, version: version.to_string(), backend })
+}
+
+/// The build selected for `engine`. An explicit choice is matched exactly and a miss stays `None`
+/// (never another build). Without one, `active.json` is followed exactly: a pointer naming a missing
+/// build, or an unreadable pointer file, stays `None`; only a library with no active pointer keeps
+/// the old first-installed default. Catalog, fit, prepare and load all use this one rule.
+pub fn selected_build(lib: &Library, engine: EngineId, explicit: Option<&BuildRef>) -> Option<InstalledBuild> {
+    let installed = installed_builds(lib, engine);
+    if let Some(wanted) = explicit {
+        return installed.into_iter().find(|b| &b.build == wanted);
+    }
+    let pointer_path = lib.engines_dir(engine).join("active.json");
+    match crate::active::read(lib, engine) {
+        Some(pointer) => installed.into_iter().find(|b| crate::active::dir_name(b) == pointer.active),
+        None if pointer_path.exists() => None,
+        None => installed.into_iter().next(),
+    }
+}
+
 /// [`installed_builds`] for a launch or build selection. Damage to an unselected build does not block a healthy explicit
 /// choice or the healthy active default. Selecting the damaged build itself (explicitly or as the active default) reports
 /// its recovery error; if every candidate is damaged, the first such error is reported instead of a misleading `NoBuild`.
@@ -774,6 +811,15 @@ pub fn find_venv_python(root: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use crate::adapter::NoProgress;
+
+    #[test]
+    fn build_text_parser_accepts_supported_separators_and_known_backends() {
+        assert_eq!(parse_build_ref(EngineId::Ninfer, "120a-cuda13").unwrap().version, "120a");
+        assert_eq!(parse_build_ref(EngineId::Ninfer, "120a-fast:cuda13").unwrap().version, "120a-fast");
+        assert_eq!(parse_build_ref(EngineId::Ninfer, "86/cuda13").unwrap().backend, Backend::Cuda13);
+        assert!(parse_build_ref(EngineId::Ninfer, "120a").is_none());
+        assert!(parse_build_ref(EngineId::Ninfer, "120a-unknown").is_none());
+    }
 
     fn meta() -> BuildMeta {
         BuildMeta {

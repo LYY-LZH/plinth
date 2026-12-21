@@ -357,13 +357,9 @@ pub fn facts_for(engine: EngineId, lib: &crate::library::Library, model: Option<
     match (engine, model) {
         (EngineId::Basalt, Some(m)) => crate::basalt::kv_facts_of(lib, m),
         (EngineId::Ninfer, m) => {
-            let installed = crate::engine_build::installed_builds(lib, EngineId::Ninfer);
-            // An explicit build choice must not silently fall back to whichever build is active:
-            // a miss is unknown capabilities, while omitting the build uses the active installed one.
-            let selected = match build {
-                Some(wanted) => installed.into_iter().find(|b| b.build.version == wanted.version && b.build.backend == wanted.backend),
-                None => installed.into_iter().next(),
-            };
+            // Explicit choices and active.json are followed exactly; a miss is unknown capabilities,
+            // never a silent fallback to another installed build.
+            let selected = crate::engine_build::selected_build(lib, EngineId::Ninfer, build);
             let caps = selected.map(|b| crate::ninfer::discover_for_build(&b, false)).unwrap_or_default();
             let (has_vision, has_mtp) = m.map(crate::ninfer::model_components).unwrap_or((false, false));
             Facts { ninfer: Some(kvsupport::NinferFacts { caps, has_vision, has_mtp }), ..Default::default() }

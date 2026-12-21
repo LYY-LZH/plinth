@@ -1005,7 +1005,19 @@ impl Management for HostManager {
                 if build.version.trim().is_empty() {
                     return Err(ManageError::new(400, Code::InvalidRequest, "build version must not be empty"));
                 }
+                if crate::engine_build::selected_build(&me.library, launch.engine, Some(build)).is_none() {
+                    return Err(ManageError::new(400, Code::NoBuild, format!("the selected {} build {} is not installed", launch.engine.label(), build.dir_name())).with("engine", launch.engine.as_str()));
+                }
                 launch.options.build = Some(build.clone());
+            } else {
+                let pointer_exists = me.library.engines_dir(launch.engine).join("active.json").exists();
+                match crate::engine_build::selected_build(&me.library, launch.engine, None) {
+                    Some(build) => launch.options.build = Some(build.build),
+                    None if pointer_exists => {
+                        return Err(ManageError::new(400, Code::NoBuild, format!("the active {} build named by active.json is not installed", launch.engine.label())).with("engine", launch.engine.as_str()));
+                    }
+                    None => {}
+                }
             }
             if let Some(p) = req.preset.as_deref() {
                 launch.preset = p.parse().map_err(|e: String| ManageError::new(400, Code::InvalidPreset, e))?;
