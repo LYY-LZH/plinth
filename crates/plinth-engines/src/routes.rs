@@ -214,15 +214,21 @@ pub(crate) async fn handle(me: &Arc<Inner>, method: &str, sub: &str, query: &str
                                         // use the launch's explicit build, else the active installed build (the
                                         // same selection preparation reads), never a different build that merely
                                         // sorts first in a cache miss.
-                                        let selected = match requested {
-                                            Some(explicit) => explicit,
-                                            None => launch.options.build.clone().or_else(|| {
-                                                (id_for_facts == crate::types::EngineId::Ninfer)
-                                                    .then(|| crate::engine_build::selected_build(&lib, id_for_facts, None).map(|b| b.build))
-                                                    .flatten()
-                                            }),
-                                        };
-                                        (crate::params::facts_for(id_for_facts, &lib, Some(&files), selected.as_ref()), selected)
+                                        match requested {
+                                            Some(None) => (crate::params::facts_for_unresolved(id_for_facts, Some(&files)), None),
+                                            Some(Some(build)) => {
+                                                let facts = crate::params::facts_for(id_for_facts, &lib, Some(&files), Some(&build));
+                                                (facts, Some(build))
+                                            }
+                                            None => {
+                                                let selected = launch.options.build.clone().or_else(|| {
+                                                    (id_for_facts == crate::types::EngineId::Ninfer)
+                                                        .then(|| crate::engine_build::selected_build(&lib, id_for_facts, None).map(|b| b.build))
+                                                        .flatten()
+                                                });
+                                                (crate::params::facts_for(id_for_facts, &lib, Some(&files), selected.as_ref()), selected)
+                                            }
+                                        }
                                     }
                                     Err(_) => (crate::kvsupport::Facts::default(), None),
                                 },
@@ -591,10 +597,17 @@ mod tests {
         ] {
             assert_eq!(selected_build_from_query(&lib, engine, b, v, k), Some(Some(want.clone())));
         }
+        for unresolved in ["999-missing", "not-a-build", "120a:cuda99"] {
+            assert_eq!(
+                selected_build_from_query(&lib, engine, Some(unresolved.into()), None, None),
+                Some(None),
+                "an explicit unresolved build must stay distinct from the default: {unresolved}",
+            );
+        }
         assert_eq!(
-            selected_build_from_query(&lib, engine, Some("999-missing".into()), None, None),
+            selected_build_from_query(&lib, engine, None, Some("120a".into()), None),
             Some(None),
-            "an explicit missing build must not fall back to the active one",
+            "a partial version/backend selection is unresolved, not the active default",
         );
     }
 }

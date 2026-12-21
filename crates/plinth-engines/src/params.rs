@@ -353,6 +353,21 @@ pub fn supported_fields(engine: EngineId, strata_native: bool) -> Vec<String> {
 /// What the catalog can say about `engine` for `model`: the facts the shared judge reads and
 /// the selected build's cached capabilities. Catalog reads never run an executable; a cache
 /// miss is "unknown", never a successful probe of whichever build happened to sort first.
+/// Facts for an explicit catalog build that could not be resolved to any installed build (malformed,
+/// version-only after removal, or missing backend): capabilities stay unknown, never the active default.
+pub fn facts_for_unresolved(engine: EngineId, model: Option<&crate::types::ModelFiles>) -> Facts {
+    match (engine, model) {
+        (EngineId::Ninfer, m) => {
+            let (has_vision, has_mtp) = m.map(crate::ninfer::model_components).unwrap_or((false, false));
+            Facts {
+                ninfer: Some(kvsupport::NinferFacts { caps: crate::ninfer::Capabilities::default(), has_vision, has_mtp }),
+                ..Default::default()
+            }
+        }
+        _ => Facts::default(),
+    }
+}
+
 pub fn facts_for(engine: EngineId, lib: &crate::library::Library, model: Option<&crate::types::ModelFiles>, build: Option<&crate::types::BuildRef>) -> Facts {
     match (engine, model) {
         (EngineId::Basalt, Some(m)) => crate::basalt::kv_facts_of(lib, m),
@@ -682,6 +697,11 @@ mod tests {
         let ring = of(&unknown, "tuning.ninfer_kv_ring");
         assert!(ring.supported, "KV ring stays available for a manual attempt on an unprobed build");
         assert_eq!(ring.why_not, "build_capabilities_unknown");
+        let unresolved = facts_for_unresolved(EngineId::Ninfer, None);
+        assert!(!unresolved.ninfer.as_ref().unwrap().caps.probed, "an unresolved explicit selection stays unknown");
+        let unresolved_catalog = catalog_with(EngineId::Ninfer, false, &unresolved);
+        assert!(of(&unresolved_catalog, "tuning.ninfer_disk_kv_path").supported);
+        assert_eq!(of(&unresolved_catalog, "tuning.ninfer_disk_kv_path").why_not, "build_capabilities_unknown");
         crate::active::write(lib, EngineId::Ninfer, "missing-active-dir", None, "test").unwrap();
         let broken = facts_for(EngineId::Ninfer, lib, None, None);
         assert!(!broken.ninfer.as_ref().unwrap().caps.probed, "a missing active pointer must not silently fall back to the first build");
