@@ -822,7 +822,7 @@ mod tests {
         assert_eq!(i.origin, "auto");
         assert_eq!(i.message.as_ref().map(|m| m.code), Some(Code::InstAutoRunning));
         assert_eq!(i.ctx, 8192);
-        assert_eq!(i.build.as_ref(), Some(&info.build), 'the published instance names the build it actually runs');
+        assert_eq!(i.build.as_ref(), Some(&info.build), "the published instance names the build it actually runs");
     }
 
     #[test]
