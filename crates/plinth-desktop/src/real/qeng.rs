@@ -476,6 +476,17 @@ fn selected_build_entry_json(b: &InstalledBuild) -> Value {
     })
 }
 
+/// A prepare run reads the selected build from the top-level plan; Q4 plans also wrap the
+/// engine plan under `q4` (older/history plans may only carry it there).
+fn plan_selected_build(plan: &Value) -> Option<plinth_engines::BuildRef> {
+    let value = if plan["selected_build"].is_null() { &plan["q4"]["selected_build"] } else { &plan["selected_build"] };
+    if value.is_null() {
+        None
+    } else {
+        serde_json::from_value::<plinth_engines::BuildRef>(value.clone()).ok()
+    }
+}
+
 /// One selection rule for plan, conversion, start and engine_list: explicit choices and active.json
 /// are followed exactly; a missing explicit build or a broken active pointer never falls back to
 /// another installed build. Only a library with no active pointer keeps the first-installed default.
@@ -858,11 +869,7 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
     ev(&h, &task, "check", "running", json!({ "message": m(Code::PrepChecking) }));
     let hw = app.refresh_hardware().await;
     let facts = engine_facts(&hw);
-    let selected_build: Option<plinth_engines::BuildRef> = if plan.json["selected_build"].is_null() {
-        None
-    } else {
-        serde_json::from_value::<plinth_engines::BuildRef>(plan.json["selected_build"].clone()).ok()
-    };
+    let selected_build: Option<plinth_engines::BuildRef> = plan_selected_build(&plan.json);
     let confirmed_download = plan.json["confirm"]["download_bytes"].as_u64().unwrap_or(0);
     let confirmed_write = plan.json["confirm"]["write_bytes"].as_u64().unwrap_or(0);
     let write_cap = approved_write_cap(&plan.json);
@@ -1516,6 +1523,16 @@ fn an_installed_build_needs_no_downloadable_package_307() {
         plinth_engines::active::write(&lib, EngineId::Ninfer, &older, None, "restore").unwrap();
         let adapter = make(&app, &root, EngineId::Ninfer).unwrap();
         assert_eq!(installed_for(adapter.as_ref(), &hw).first().unwrap().build.version, "2025.1");
+    }
+
+    #[test]
+    fn local_plan_selected_build_is_read_from_top_level_or_nested_q4() {
+        let build = plinth_engines::BuildRef { engine: EngineId::Ninfer, version: "2025.2".into(), backend: plinth_engines::Backend::Cuda13 };
+        let obj = json!({"engine": "ninfer", "version": "2025.2", "backend": "cuda13"});
+        assert_eq!(plan_selected_build(&json!({ "selected_build": obj })), Some(build.clone()));
+        assert_eq!(plan_selected_build(&json!({ "selected_build": null, "q4": { "selected_build": obj } })), Some(build.clone()));
+        assert_eq!(plan_selected_build(&json!({ "selected_build": null, "q4": { "selected_build": null } })), None);
+        assert_eq!(plan_selected_build(&json!({})), None, "an unspecified build keeps the active default");
     }
 
     // ---- a folder that is the source of an installed build is not offered for a second check ----

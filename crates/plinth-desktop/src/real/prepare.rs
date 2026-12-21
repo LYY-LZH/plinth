@@ -2512,7 +2512,7 @@ async fn plan_q4_with_build(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: pl
         "source_order": "huggingface_only", "source_plan": [],
         "download_gb": gb(install_bytes), "reuse_gb": model_gb, "disk_needed_gb": gb(install_bytes + write_bytes), "free_gb": free.map(gb),
         "ok": problems.is_empty(), "problems": problems, "needs_convert": qp.needs_prepare, "convert_ready": derived_ready, "verdict": verdict,
-        "engine_install": q["engine_install"], "confirm": big_json, "q4": q,
+        "engine_install": q["engine_install"], "confirm": big_json, "selected_build": q["selected_build"], "q4": q,
         // What this PC's own copy of the model says about pictures, and what a run of it would say (issue #282): the
         // request is the model's own files with the saved choice, the run's answer is unknown until something runs.
         "multimodal": plan_multimodal(root, &req.repo, &file_name),
