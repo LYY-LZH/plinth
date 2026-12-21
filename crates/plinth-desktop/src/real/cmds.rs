@@ -1551,7 +1551,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn start_build_field_parses_explicit_build_and_preserves_default() {
+    fn start_build_field_parses_explicit_ninfer_build_and_preserves_default() {
         assert!(parse_start_build("ninfer", "m.ninfer", None).unwrap().is_none());
         let build = parse_start_build("ninfer", "m.ninfer", Some("2025.2-cuda13")).unwrap().unwrap();
         assert_eq!(build.engine, plinth_engines::EngineId::Ninfer);

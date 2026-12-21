@@ -174,6 +174,8 @@ jobs:
       # NInfer is Windows-only: the library --lib step above does not select the desktop test
       # harness, and ninfer_review is an integration test that generates temp fixtures without
       # a real engine or model. Run those focused cases on PRs that touch the NInfer paths.
+      # The #453 desktop shared-companion recovery tests are cfg(windows) and in the same test
+      # binary; include their exact filters in this same cargo test call, without a new job.
       - name: NInfer focused tests on related PRs
         if: github.event_name == 'pull_request'
         shell: node {0}
@@ -200,7 +202,19 @@ jobs:
           execFileSync('cargo', ['test', '-p', 'plinth-cli', '--test', 'ninfer_review'], {
             stdio: 'inherit'
           })
-          execFileSync('cargo', ['test', '-p', 'plinth-desktop', '--lib', 'ninfer'], {
+          const desktopFilters = [
+            'ninfer',
+            // #453 shared-companion import recovery/conflict tests (cfg(windows))
+            'desktop_replace_pending_recovery_refuses_before_library_adoption',
+            'desktop_replace_retained_only_recovery_refuses_before_library_adoption',
+            'desktop_replace_without_recovery_still_imports_and_adopts_library',
+            'desktop_non_replace_controls_still_reach_normal_conflict_and_keep_retained_entries',
+            'desktop_replace_recovery_appearing_after_precheck_is_rejected_without_deleting_or_success',
+            'desktop_mixed_batch_refreshes_unchanged_retained_model_and_replaces_changed_model',
+            'desktop_mixed_batch_still_refuses_pending_recovery_on_unchanged_model',
+            'desktop_junction_preview_and_confirmation_use_the_canonical_projector_identity',
+          ]
+          execFileSync('cargo', ['test', '-p', 'plinth-desktop', '--lib', '--', ...desktopFilters], {
             stdio: 'inherit'
           })
 

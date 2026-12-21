@@ -1526,7 +1526,7 @@ fn an_installed_build_needs_no_downloadable_package_307() {
     }
 
     #[test]
-    fn local_plan_selected_build_is_read_from_top_level_or_nested_q4() {
+    fn local_plan_selected_build_reads_ninfer_build_from_top_level_or_nested_q4() {
         let build = plinth_engines::BuildRef { engine: EngineId::Ninfer, version: "2025.2".into(), backend: plinth_engines::Backend::Cuda13 };
         let obj = json!({"engine": "ninfer", "version": "2025.2", "backend": "cuda13"});
         assert_eq!(plan_selected_build(&json!({ "selected_build": obj })), Some(build.clone()));
