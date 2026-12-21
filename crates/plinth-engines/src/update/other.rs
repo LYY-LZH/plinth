@@ -918,11 +918,6 @@ impl Updater {
         info.installed_backend = current.map(|b| b.build.backend);
         info.installed_release = current.and_then(release_of);
         info.previous_build = active::read(&self.lib, engine).and_then(|p| p.previous);
-        if engine == EngineId::Ninfer {
-            info.support = UpdateSupport::ManualImportOnly;
-            info.support_note = Some("NInfer is used in place from a build folder you already have; Plinth does not download or update it.".into());
-            return info;
-        }
         match self.resolve_target(engine, current, force) {
             Ok(mut t) => {
                 if !t.checksum_trust().is_trusted() {

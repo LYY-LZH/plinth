@@ -7,22 +7,24 @@
 //! `.ninfer` model. Its own DLLs beside the executable are reused as they are; nothing from
 //! another engine is needed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
 use crate::adapter::{EngineAdapter, Progress, SideInputs};
-use crate::engine_build::{installed_builds, write_referenced, BuildMeta, LinkItem};
+use crate::engine_build::{installed_builds, lock_destination, write_referenced, BuildMeta, LinkItem};
 use crate::error::{Error, IoContext, Result};
 use crate::gguf::GgufFacts;
-use crate::hardware::{Devices, GpuVendor, HardwareFacts};
+use crate::hardware::{Devices, GpuSet, GpuVendor, HardwareFacts};
 use crate::library::Library;
 use crate::supervisor::free_port;
 use crate::types::*;
 
 mod discovery;
-pub use discovery::{Capabilities, discover_for_build};
+#[cfg(test)]
+pub(crate) use discovery::remember_for_test;
+pub use discovery::{discover_for_build, known_for_build, Capabilities};
 
 const EXE_STEM: &str = "ninfer-serve";
 
@@ -100,6 +102,9 @@ impl NinferAdapter {
 
     pub fn with_scan_dir(mut self, dir: PathBuf, origin: impl Into<String>) -> Self {
         let origin = origin.into();
+        // Registration happens later, with the engine folder as its cwd. Keep the caller's
+        // meaning of a relative --scan path instead of reinterpretating it at launch time.
+        let dir = if dir.is_absolute() { dir } else { std::env::current_dir().map(|cwd| cwd.join(&dir)).unwrap_or(dir) };
         if !self.scan_dirs.iter().any(|(d, _)| d == &dir) {
             self.scan_dirs.push((dir, origin));
         }
@@ -213,28 +218,159 @@ fn folder_size(path: &Path) -> u64 {
     total
 }
 
-/// Reads the JSON header stored in a `.ninfer` v3 file. Only the header is read, never the weights.
-fn read_header_json(path: &Path) -> Option<serde_json::Value> {
+const ENTRY_MAGIC: &[u8; 8] = b"NINFER\0\x03";
+const PART_MAGIC: &[u8; 8] = b"NINPRT\0\x03";
+const FIXED_HEADER_BYTES: u64 = 32;
+const PAYLOAD_ALIGNMENT: u64 = 4096;
+const MAX_DIRECTORY_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug)]
+struct PackDirectory {
+    json: serde_json::Value,
+    shards: Vec<PathBuf>,
+    total_bytes: u64,
+    payload_bytes: u64,
+}
+
+fn invalid_pack(path: &Path, reason: impl Into<String>) -> Error {
+    Error::NotGguf { path: path.to_path_buf(), reason: reason.into() }
+}
+
+fn required_u64(value: &serde_json::Value, path: &Path, label: &str) -> Result<u64> {
+    value.as_u64().filter(|v| *v > 0).ok_or_else(|| invalid_pack(path, format!("{label} must be a positive integer")))
+}
+
+fn required_framing(root: &serde_json::Value, path: &Path) -> Result<u64> {
+    let object = root.as_object().ok_or_else(|| invalid_pack(path, "the directory must be a JSON object"))?;
+    for key in ["components", "objects", "bindings", "uses", "files"] {
+        if !object.contains_key(key) {
+            return Err(invalid_pack(path, format!("the directory is missing {key}")));
+        }
+    }
+    if !root["bindings"].is_object() || !root["uses"].is_array() {
+        return Err(invalid_pack(path, "bindings must be an object and uses must be an array"));
+    }
+    for key in ["metadata", "provenance"] {
+        // Optional metadata is deliberately not interpreted: newer producers may add fields.
+        if object.get(key).is_some_and(|v| !v.is_object()) {
+            return Err(invalid_pack(path, format!("{key} must be an object")));
+        }
+    }
+    let components = root["components"].as_object().ok_or_else(|| invalid_pack(path, "components must be an object"))?;
+    if !components.get("text").and_then(|v| v.get("config")).is_some_and(serde_json::Value::is_object) {
+        return Err(invalid_pack(path, "components.text.config must be an object"));
+    }
+    for (name, component) in components {
+        if !component.get("config").is_some_and(serde_json::Value::is_object) {
+            return Err(invalid_pack(path, format!("component {name} has no config object")));
+        }
+    }
+    let files = root["files"].as_array().filter(|v| !v.is_empty()).ok_or_else(|| invalid_pack(path, "files must be a nonempty array"))?;
+    let mut total = 0u64;
+    for (index, file) in files.iter().enumerate() {
+        let bytes = required_u64(&file["payload_bytes"], path, "file payload_bytes")?;
+        total = total.checked_add(bytes).ok_or_else(|| invalid_pack(path, "the declared payload size overflows u64"))?;
+        let name = &file["path"];
+        if index == 0 {
+            if !name.is_null() {
+                return Err(invalid_pack(path, "the entry file path must be null"));
+            }
+        } else if !name.as_str().is_some_and(|s| {
+            !s.is_empty() && s != "." && s != ".." && !s.contains(['/', '\\', '\0']) && s.chars().all(|c| !c.is_control())
+        }) {
+            return Err(invalid_pack(path, "a continuation has an invalid sibling filename"));
+        }
+    }
+    let objects = root["objects"].as_array().filter(|v| !v.is_empty()).ok_or_else(|| invalid_pack(path, "objects must be a nonempty array"))?;
+    let mut previous_end = 0u64;
+    for object in objects {
+        let kind = object["kind"].as_str().ok_or_else(|| invalid_pack(path, "an object has no kind"))?;
+        match kind {
+            "tensor" if object["shape"].is_array() && object["format"].is_string() && object["layout"].is_string() => {}
+            "resource" if object["encoding"].is_string() => {}
+            "tensor" | "resource" => return Err(invalid_pack(path, "an object descriptor is incomplete")),
+            _ => return Err(invalid_pack(path, format!("unknown object kind {kind}"))),
+        }
+        if !object["id"].as_str().is_some_and(|s| !s.is_empty()) {
+            return Err(invalid_pack(path, "an object has no id"));
+        }
+        let offset = object["offset"].as_u64().ok_or_else(|| invalid_pack(path, "object offset must be a nonnegative integer"))?;
+        let bytes = required_u64(&object["bytes"], path, "object bytes")?;
+        let end = offset.checked_add(bytes).ok_or_else(|| invalid_pack(path, "an object range overflows u64"))?;
+        if offset < previous_end || end > total {
+            return Err(invalid_pack(path, "an object overlaps, is out of order, or exceeds the declared payload"));
+        }
+        previous_end = end;
+    }
+    Ok(total)
+}
+
+/// Read and validate the v3 framing and every payload member. A readable JSON header alone is
+/// not enough to register a model: truncated weights must fail here, before launch.
+fn read_pack(path: &Path) -> Result<PackDirectory> {
     use std::io::Read;
-    let mut f = std::fs::File::open(path).ok()?;
+
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().at("resolve current directory")?.join(path)
+    };
+    let mut file = std::fs::File::open(&path).at(&path)?;
+    let file_bytes = file.metadata().at(&path)?.len();
     let mut fixed = [0u8; 32];
-    f.read_exact(&mut fixed).ok()?;
-    if &fixed[..6] != b"NINFER" {
-        return None;
+    file.read_exact(&mut fixed).at(&path)?;
+    if &fixed[..8] != ENTRY_MAGIC {
+        return Err(invalid_pack(&path, "the file does not start with NInfer v3 entry magic"));
     }
-    let len = u64::from_le_bytes(fixed[8..16].try_into().ok()?);
-    if len == 0 || len > 64 * 1024 * 1024 {
-        return None;
+    let json_bytes = u64::from_le_bytes(fixed[8..16].try_into().expect("8-byte slice"));
+    if json_bytes == 0 || json_bytes > MAX_DIRECTORY_BYTES || json_bytes > file_bytes.saturating_sub(FIXED_HEADER_BYTES) {
+        return Err(invalid_pack(&path, "invalid directory length"));
     }
-    let mut buf = vec![0u8; len as usize];
-    f.read_exact(&mut buf).ok()?;
-    serde_json::from_slice(&buf).ok()
+    let mut buf = vec![0u8; json_bytes as usize];
+    file.read_exact(&mut buf).at(&path)?;
+    let json: serde_json::Value = serde_json::from_slice(&buf).map_err(|e| invalid_pack(&path, format!("invalid directory JSON: {e}")))?;
+    let payload_bytes = required_framing(&json, &path)?;
+    let metadata_end = FIXED_HEADER_BYTES.checked_add(json_bytes).ok_or_else(|| invalid_pack(&path, "directory length overflows u64"))?;
+    let payload_start = metadata_end
+        .checked_add(PAYLOAD_ALIGNMENT - 1)
+        .map(|v| v / PAYLOAD_ALIGNMENT * PAYLOAD_ALIGNMENT)
+        .ok_or_else(|| invalid_pack(&path, "payload offset overflows u64"))?;
+    let files = json["files"].as_array().expect("validated above");
+    let entry_payload = files[0]["payload_bytes"].as_u64().expect("validated above");
+    let expected_entry = payload_start.checked_add(entry_payload).ok_or_else(|| invalid_pack(&path, "entry length overflows u64"))?;
+    if file_bytes != expected_entry {
+        return Err(invalid_pack(&path, format!("entry length differs from the directory (expected {expected_entry} bytes, found {file_bytes})")));
+    }
+    let mut shards = vec![path.clone()];
+    let mut total_bytes = file_bytes;
+    let mut names = HashSet::new();
+    for (index, record) in files.iter().enumerate().skip(1) {
+        let name = record["path"].as_str().expect("validated above");
+        if !names.insert(name) {
+            return Err(invalid_pack(&path, "duplicate continuation filename"));
+        }
+        let part_path = path.parent().unwrap_or(Path::new(".")).join(name);
+        let mut part = std::fs::File::open(&part_path).map_err(|e| invalid_pack(&part_path, format!("cannot open continuation: {e}")))?;
+        let length = part.metadata().at(&part_path)?.len();
+        let payload = record["payload_bytes"].as_u64().expect("validated above");
+        let expected = PAYLOAD_ALIGNMENT.checked_add(payload).ok_or_else(|| invalid_pack(&part_path, "continuation length overflows u64"))?;
+        if length != expected {
+            return Err(invalid_pack(&part_path, format!("continuation length differs from the directory (expected {expected} bytes, found {length})")));
+        }
+        let mut header = [0u8; 32];
+        part.read_exact(&mut header).at(&part_path)?;
+        let declared_index = u64::from_le_bytes(header[8..16].try_into().expect("8-byte slice"));
+        if &header[..8] != PART_MAGIC || declared_index != index as u64 || header[16..32] != fixed[16..32] {
+            return Err(invalid_pack(&part_path, "continuation header does not belong to this entry"));
+        }
+        total_bytes = total_bytes.checked_add(length).ok_or_else(|| invalid_pack(&path, "total file size overflows u64"))?;
+        shards.push(part_path);
+    }
+    Ok(PackDirectory { json, shards, total_bytes, payload_bytes })
 }
 
 fn has_component(path: &Path, name: &str) -> bool {
-    read_header_json(path)
-        .and_then(|v| v.get("components").and_then(|c| c.get(name)).map(|c| !c.is_null()))
-        .unwrap_or(false)
+    read_pack(path).ok().and_then(|pack| pack.json.get("components").and_then(|c| c.get(name)).map(|c| !c.is_null())).unwrap_or(false)
 }
 
 /// Whether the `.ninfer` file carries the vision tower and the MTP drafter.
@@ -245,36 +381,28 @@ pub fn model_components(model: &ModelFiles) -> (bool, bool) {
 
 /// Builds the Plinth model record for a native `.ninfer` file from its header.
 pub fn model_files(path: &Path) -> Result<ModelFiles> {
-    let meta = std::fs::metadata(path).at(path)?;
-    if !meta.is_file() {
-        return Err(Error::NotGguf { path: path.to_path_buf(), reason: "it is not a file".into() });
-    }
+    let pack = read_pack(path)?;
+    let path = &pack.shards[0];
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("model").to_string();
     let mut facts = GgufFacts::default();
     facts.version = 3;
     facts.general_type = Some("model".into());
-    if let Some(v) = read_header_json(path) {
-        let comps = v.get("components");
-        facts.declares_vision = comps.and_then(|c| c.get("vision")).is_some_and(|c| !c.is_null());
-        if let Some(cfg) = comps.and_then(|c| c.get("text")).and_then(|t| t.get("config")) {
-            facts.architecture = cfg.get("model_type").and_then(|x| x.as_str()).map(str::to_string)
-                .or_else(|| cfg.get("architectures").and_then(|a| a.get(0)).and_then(|x| x.as_str()).map(str::to_string));
-            facts.context_length = cfg.get("max_position_embeddings").and_then(|x| x.as_u64());
-            facts.block_count = cfg.get("num_hidden_layers").and_then(|x| x.as_u64());
-            facts.embedding_length = cfg.get("hidden_size").and_then(|x| x.as_u64());
-            facts.head_count = cfg.get("num_attention_heads").and_then(|x| x.as_u64());
-            facts.head_count_kv = cfg.get("num_key_value_heads").and_then(|x| x.as_u64());
-            facts.key_length = cfg.get("head_dim").and_then(|x| x.as_u64());
-        }
-        facts.name = v.get("metadata").and_then(|m| m.get("name")).and_then(|x| x.as_str()).map(str::to_string);
-    } else {
-        return Err(Error::NotGguf {
-            path: path.to_path_buf(),
-            reason: "the file does not start with a NInfer v3 header".into(),
-        });
+    let v = pack.json;
+    let comps = v.get("components");
+    facts.declares_vision = comps.and_then(|c| c.get("vision")).is_some_and(|c| !c.is_null());
+    if let Some(cfg) = comps.and_then(|c| c.get("text")).and_then(|t| t.get("config")) {
+        facts.architecture = cfg.get("model_type").and_then(|x| x.as_str()).map(str::to_string)
+            .or_else(|| cfg.get("architectures").and_then(|a| a.get(0)).and_then(|x| x.as_str()).map(str::to_string));
+        facts.context_length = cfg.get("max_position_embeddings").and_then(|x| x.as_u64());
+        facts.block_count = cfg.get("num_hidden_layers").and_then(|x| x.as_u64());
+        facts.embedding_length = cfg.get("hidden_size").and_then(|x| x.as_u64());
+        facts.head_count = cfg.get("num_attention_heads").and_then(|x| x.as_u64());
+        facts.head_count_kv = cfg.get("num_key_value_heads").and_then(|x| x.as_u64());
+        facts.key_length = cfg.get("head_dim").and_then(|x| x.as_u64());
     }
-    facts.data_bytes = meta.len().saturating_sub(1024);
-    Ok(ModelFiles { name: stem, shards: vec![path.to_path_buf()], total_bytes: meta.len(), facts, companions: Vec::new() })
+    facts.name = v.get("metadata").and_then(|m| m.get("name")).and_then(|x| x.as_str()).map(str::to_string);
+    facts.data_bytes = pack.payload_bytes;
+    Ok(ModelFiles { name: stem, shards: pack.shards, total_bytes: pack.total_bytes, facts, companions: Vec::new() })
 }
 
 fn preset_values(preset: PresetId, wanted_context: Option<u32>) -> (u32, u32, u32, bool) {
@@ -376,11 +504,19 @@ impl EngineAdapter for NinferAdapter {
             });
         }
         let build = BuildRef { engine: EngineId::Ninfer, version: found.version.clone(), backend: found.backend };
-        let dest = self.library.build_dir(EngineId::Ninfer, &build.dir_name());
+        let dir_name = build.dir_name();
+        // The version parsed from a bare ninfer-serve.exe is always "local". Serialize
+        // registration and never let a second source silently replace the first receipt.
+        let _destination = lock_destination(&self.library, EngineId::Ninfer, &dir_name)?;
+        let dest = self.library.build_dir(EngineId::Ninfer, &dir_name);
         if let Some(done) = crate::engine_build::installed_from(&dest) {
             if same_exe(&done.server_exe, &found.server_exe) {
                 return Ok(done);
             }
+            return Err(Error::ImportConflict(format!(
+                "the NInfer registration '{}' already references {}. Importing {} would replace that registration while leaving both sources on disk. Remove the old registration first or give the other build a distinct versioned executable name.",
+                dir_name, done.server_exe.display(), found.server_exe.display()
+            )));
         }
         let items = vec![LinkItem { from: found.root.clone(), to: PathBuf::from(".") }];
         let meta = BuildMeta {
@@ -431,11 +567,11 @@ impl EngineAdapter for NinferAdapter {
 
     fn plan(&self, model: &ModelFiles, opts: &LaunchOptions) -> Result<PrepPlan> {
         check_extra_args_for(EngineId::Ninfer, false, &opts.extra_args).map_err(Error::Unsupported)?;
-        if model.shards.len() != 1
+        if model.shards.is_empty()
             || !model.first().extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("ninfer"))
         {
             return Err(Error::Unsupported(
-                "NInfer runs one native .ninfer model file at a time. Choose a .ninfer model for this engine.".into(),
+                "NInfer launches a native .ninfer entry file. Choose the entry file and keep any continuation files beside it.".into(),
             ));
         }
         let installed = self.installed();
@@ -524,24 +660,97 @@ impl EngineAdapter for NinferAdapter {
         self.prepared_readonly(plan)
     }
 
-    fn launch_spec(&self, prepared: &Prepared, preset: &Preset, _hw: &HardwareFacts) -> LaunchSpec {
-        let caps = discover_for_build(&prepared.build, true);
-        let (has_vision, has_mtp) = model_components(&prepared.model);
-        self.launch_spec_with(&prepared, preset, &caps, has_vision, has_mtp)
+    fn gpu_plan(&self, build: &InstalledBuild, _model: &ModelFiles, hw: &HardwareFacts, opts: &LaunchOptions) -> crate::gpuplan::GpuPlan {
+        let caps = discover_for_build(build, false);
+        device_binding(hw, opts, &caps).2
     }
 
-    fn launch_spec_preview(&self, prepared: &Prepared, preset: &Preset, _hw: &HardwareFacts) -> LaunchPreview {
+    fn launch_spec(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts) -> LaunchSpec {
+        let caps = discover_for_build(&prepared.build, true);
+        let (has_vision, has_mtp) = model_components(&prepared.model);
+        self.launch_spec_with(prepared, preset, &caps, has_vision, has_mtp, hw)
+    }
+
+    fn launch_spec_preview(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts) -> LaunchPreview {
         // A preview runs no engine program: it uses the recorded help answer if there is one,
         // and otherwise the baseline flags earlier launches passed.
         let caps = discover_for_build(&prepared.build, false);
         let (has_vision, has_mtp) = model_components(&prepared.model);
-        let spec = self.launch_spec_with(prepared, preset, &caps, has_vision, has_mtp);
+        let spec = self.launch_spec_with(prepared, preset, &caps, has_vision, has_mtp, hw);
+        let plan = self.gpu_plan(&prepared.build, &prepared.model, hw, &prepared.options);
         let mut probes = Vec::new();
         if !caps.probed {
             probes.push("A real start asks this NInfer build with --help once to see which optional flags it has; this preview uses the baseline flags.".into());
         }
-        LaunchPreview { spec, plan: crate::gpuplan::GpuPlan::default(), probes }
+        LaunchPreview { spec, plan, probes }
     }
+}
+
+/// Bind the requested hardware-list cards to NVIDIA CUDA ordinals. The same binding is used
+/// by the launch spec and the GPU plan, so memory/context previews cannot describe another card.
+fn device_binding(hw: &HardwareFacts, opts: &LaunchOptions, caps: &Capabilities) -> (Vec<String>, Vec<(String, String)>, crate::gpuplan::GpuPlan) {
+    use crate::gpuplan::{GpuPlan, Supported};
+
+    let requested = opts.tuning.devices.clone().unwrap_or(Devices::Auto);
+    let explicit = matches!(requested, Devices::Cards(_));
+    let (chosen, _) = hw.launch_gpus(&requested, Some(GpuVendor::Nvidia), opts.force_cpu, true);
+    let selected = GpuSet {
+        indices: chosen.indices.iter().copied().filter(|i| hw.gpus.get(*i).is_some_and(|g| g.vendor == GpuVendor::Nvidia)).collect(),
+    };
+    let ordinals = hw.vendor_indices(&selected);
+    let mut notes = Vec::new();
+    if matches!(requested, Devices::Cpu) {
+        notes.push("NInfer needs an NVIDIA GPU; the CPU device choice is ignored.".to_string());
+    }
+    for index in &chosen.indices {
+        match hw.gpus.get(*index) {
+            Some(g) if g.vendor != GpuVendor::Nvidia => notes.push(format!("Card {} ({}) is not NVIDIA; NInfer cannot use that selection.", index + 1, g.name)),
+            None => notes.push(format!("Card {} has no hardware facts and was not replaced with another card.", index + 1)),
+            _ => {}
+        }
+    }
+    let mut plan = if ordinals.len() != selected.indices.len() {
+        GpuPlan::engine_chooses(requested.clone(), Supported::Unknown, "the selected cards have no stable NVIDIA CUDA ordinal mapping", GpuSet::default(), Vec::new())
+    } else if !explicit {
+        let assumed = selected.indices.first().copied().map(|i| GpuSet { indices: vec![i] }).unwrap_or_default();
+        GpuPlan::engine_chooses(requested.clone(), Supported::ChoosesItself, "NInfer chooses its default CUDA device when no explicit card list is requested", assumed, Vec::new())
+    } else if ordinals.is_empty() {
+        GpuPlan::engine_chooses(requested.clone(), Supported::Unknown, "none of the explicitly selected cards is a usable NVIDIA CUDA device; choose an NVIDIA card before launch", GpuSet::default(), Vec::new())
+    } else if ordinals.len() == 1 {
+        if caps.has("--device") {
+            GpuPlan::one_of(requested.clone(), Supported::OneDevice { flag: "--device" }, selected.indices[0], vec!["--device".into(), ordinals[0].to_string()])
+        } else {
+            GpuPlan::one_of(requested.clone(), Supported::ChoosesItself, selected.indices[0], Vec::new())
+                .with_env(GpuPlan::cuda_visibility(&ordinals))
+                .with_note("This build has no --device flag; CUDA visibility preserves the selected card.")
+        }
+    } else if caps.has("--devices") {
+        let list = ordinals.iter().map(usize::to_string).collect::<Vec<_>>().join(",");
+        GpuPlan::cards(
+            requested.clone(),
+            Supported::DeviceList { flag: "--devices", form: crate::multigpu::ValueForm::Comma },
+            selected.clone(),
+            vec!["--devices".into(), list],
+        )
+    } else {
+        GpuPlan::engine_chooses(
+            requested.clone(),
+            Supported::Unclear { why: "the build documents no multi-device list".into() },
+            "This NInfer build does not document a multi-device spread. All requested cards remain visible, but which of them runs is unknown; select one card for a guaranteed choice.",
+            GpuSet::default(),
+            Vec::new(),
+        )
+        .with_env(GpuPlan::cuda_visibility(&ordinals))
+        .with_note("The multi-card request was not collapsed to the first card; unsupported spreading is reported instead.")
+    };
+    for note in notes {
+        plan = plan.with_note(note);
+    }
+    // The launch and the preview consume the exact same binding, including the unsupported
+    // multi-card case; there is no second device-collapse implementation to drift apart.
+    let args = plan.args.clone();
+    let env = plan.env.clone();
+    (args, env, plan)
 }
 
 impl NinferAdapter {
@@ -552,6 +761,7 @@ impl NinferAdapter {
         caps: &Capabilities,
         has_vision: bool,
         has_mtp: bool,
+        hw: &HardwareFacts,
     ) -> LaunchSpec {
         let model = prepared.model.first();
         let alias = prepared.options.alias.clone().unwrap_or_else(|| prepared.model.name.clone());
@@ -586,19 +796,6 @@ impl NinferAdapter {
         push!("--port", prepared.port);
         push!("--model-id", alias);
         push!("--max-context", ctx);
-
-        if let Some(dev) = &t.devices {
-            if let Devices::Cards(cards) = dev {
-                if cards.len() > 1 && !cfg!(windows) && caps.has("--devices") {
-                    let list = cards.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",");
-                    push!("--devices", list);
-                } else if let Some(first) = cards.first() {
-                    if caps.has("--device") {
-                        push!("--device", first);
-                    }
-                }
-            }
-        }
 
         if caps.has("--kv-capacity") {
             push!("--kv-capacity", kv_text);
@@ -773,6 +970,10 @@ impl NinferAdapter {
             }
         }
 
+        let (device_args, device_env, _) = device_binding(hw, &prepared.options, caps);
+        args.extend(device_args);
+        env.extend(device_env);
+
         // The person's own extra arguments come last: NInfer keeps the last value of a repeated option.
         args.extend(prepared.options.extra_args.iter().cloned());
         LaunchSpec {
@@ -895,6 +1096,26 @@ mod tests {
         c
     }
 
+    fn mixed_hardware() -> HardwareFacts {
+        let gpu = |name: &str, vendor: GpuVendor| crate::hardware::GpuFacts {
+            name: name.into(),
+            vendor,
+            vram_total_mib: 16 * 1024,
+            vram_free_mib: Some(12 * 1024),
+            compute_capability: (vendor == GpuVendor::Nvidia).then_some((12, 0)),
+            driver_version: None,
+        };
+        HardwareFacts {
+            gpus: vec![
+                gpu("Intel Arc", GpuVendor::Intel),
+                gpu("NVIDIA helper", GpuVendor::Nvidia),
+                gpu("NVIDIA render", GpuVendor::Nvidia),
+            ],
+            ram_total_bytes: 64 * 1024 * 1024 * 1024,
+            ram_free_bytes: None,
+        }
+    }
+
     fn prepared_with(tuning: Tuning, extra: Vec<String>) -> Prepared {
         Prepared {
             engine: EngineId::Ninfer,
@@ -961,7 +1182,7 @@ mod tests {
             ..Default::default()
         };
         let p = prepared_with(tuning, vec!["--custom".into(), "1".into()]);
-        let spec = NinferAdapter::new(Library::new(std::env::temp_dir())).launch_spec_with(&p, &preset(PresetId::Balanced), &full_caps(false), true, true);
+        let spec = NinferAdapter::new(Library::new(std::env::temp_dir())).launch_spec_with(&p, &preset(PresetId::Balanced), &full_caps(false), true, true, &mixed_hardware());
         assert_eq!(value_after(&spec.args, "--kv-dtype").as_deref(), Some("bf16"));
         assert_eq!(value_after(&spec.args, "--kv-capacity").as_deref(), Some("auto"));
         assert_eq!(value_after(&spec.args, "--host-kv-mib").as_deref(), Some("4096"));
@@ -978,7 +1199,7 @@ mod tests {
         assert_eq!(value_after(&spec.args, "--context-cache-policy").as_deref(), Some("default"));
         assert_eq!(value_after(&spec.args, "--disk-kv-path").as_deref(), Some("/tmp/ninfer-kv"));
         assert_eq!(value_after(&spec.args, "--disk-kv-gib").as_deref(), Some("16"));
-        assert_eq!(value_after(&spec.args, "--device").as_deref(), Some("1"));
+        assert_eq!(value_after(&spec.args, "--device").as_deref(), Some("0"));
         assert!(spec.args.iter().any(|a| a == "--no-cuda-graph"));
         assert!(!spec.args.iter().any(|a| a == "--cuda-graph-allowance-mib"));
         assert!(spec.args.iter().any(|a| a == "--greedy"));
@@ -1003,7 +1224,7 @@ mod tests {
         };
         let p = prepared_with(tuning, Vec::new());
         let adapter = NinferAdapter::new(Library::new(std::env::temp_dir()));
-        let spec = adapter.launch_spec_with(&p, &preset(PresetId::Balanced), &full_caps(true), true, true);
+        let spec = adapter.launch_spec_with(&p, &preset(PresetId::Balanced), &full_caps(true), true, true, &HardwareFacts::default());
         assert_eq!(spec.env.get("NINFER_KV_WINDOW").map(String::as_str), Some("4096"));
         assert_eq!(spec.env.get("NINFER_KV_RETRIEVE").map(String::as_str), Some("8192"));
         assert_eq!(spec.env.get("NINFER_KV_RING").map(String::as_str), Some("1"));
@@ -1011,7 +1232,7 @@ mod tests {
         assert_eq!(value_after(&spec.args, "--max-concurrency").as_deref(), Some("1"));
         assert_eq!(value_after(&spec.args, "--max-shared-prefixes").as_deref(), Some("0"));
 
-        let plain = adapter.launch_spec_with(&p, &preset(PresetId::Balanced), &full_caps(false), true, true);
+        let plain = adapter.launch_spec_with(&p, &preset(PresetId::Balanced), &full_caps(false), true, true, &mixed_hardware());
         assert!(!plain.env.contains_key("NINFER_KV_WINDOW"));
         assert_eq!(value_after(&plain.args, "--max-shared-prefixes").as_deref(), Some("5"));
     }
@@ -1030,7 +1251,7 @@ mod tests {
             ..Default::default()
         };
         let p = prepared_with(tuning, Vec::new());
-        let spec = NinferAdapter::new(Library::new(std::env::temp_dir())).launch_spec_with(&p, &preset(PresetId::Balanced), &caps, true, true);
+        let spec = NinferAdapter::new(Library::new(std::env::temp_dir())).launch_spec_with(&p, &preset(PresetId::Balanced), &caps, true, true, &HardwareFacts::default());
         assert!(!spec.args.iter().any(|a| a == "--disk-kv-path"));
         assert!(!spec.args.iter().any(|a| a == "--cuda-graph-allowance-mib"));
         assert!(!spec.args.iter().any(|a| a == "--vision"));
@@ -1087,5 +1308,136 @@ mod tests {
         let arch = found_from_exe(&engine.join("ninfer-serve-120a.exe"), "test").unwrap();
         assert_eq!(arch.version, "120a");
         assert!(arch.recognition.unwrap().contains("sm_120a"));
+    }
+
+    fn test_directory(files: serde_json::Value, payload_bytes: u64) -> serde_json::Value {
+        serde_json::json!({
+            "components": {"text": {"config": {"model_type": "qwen3_5", "max_position_embeddings": 32768}}},
+            "objects": [{"id": "weights", "kind": "resource", "encoding": "raw", "offset": 0, "bytes": payload_bytes}],
+            "bindings": {}, "uses": [], "files": files,
+            "metadata": {"name": "Demo", "future_optional_metadata": {"anything": [1, 2, 3]}},
+            "provenance": {"future_producer": "unknown-but-valid"}
+        })
+    }
+
+    fn write_test_entry(path: &Path, directory: &serde_json::Value, actual_payload: usize) {
+        let json = serde_json::to_vec(directory).unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(ENTRY_MAGIC);
+        bytes.extend_from_slice(&(json.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&[7u8; 16]);
+        bytes.extend_from_slice(&json);
+        bytes.resize(bytes.len().div_ceil(PAYLOAD_ALIGNMENT as usize) * PAYLOAD_ALIGNMENT as usize, 0);
+        bytes.resize(bytes.len() + actual_payload, 9);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn pack_with_unfamiliar_optional_metadata_is_valid() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("demo.ninfer");
+        let directory = test_directory(serde_json::json!([{"path": null, "payload_bytes": 32}]), 32);
+        write_test_entry(&path, &directory, 32);
+        let model = model_files(&path).unwrap();
+        assert_eq!(model.total_bytes, PAYLOAD_ALIGNMENT + 32);
+        assert_eq!(model.facts.data_bytes, 32);
+        assert_eq!(model.facts.name.as_deref(), Some("Demo"));
+    }
+
+    #[test]
+    fn readable_header_with_missing_payload_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("truncated.ninfer");
+        let directory = test_directory(serde_json::json!([{"path": null, "payload_bytes": 4096}]), 4096);
+        write_test_entry(&path, &directory, 0);
+        let error = model_files(&path).unwrap_err().to_string();
+        assert!(error.contains("entry length differs"), "{error}");
+    }
+
+    #[test]
+    fn multipart_pack_checks_every_continuation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("demo.ninfer");
+        let directory = test_directory(
+            serde_json::json!([
+                {"path": null, "payload_bytes": 16},
+                {"path": "demo.part", "payload_bytes": 32}
+            ]),
+            48,
+        );
+        write_test_entry(&path, &directory, 16);
+        let mut part = Vec::new();
+        part.extend_from_slice(PART_MAGIC);
+        part.extend_from_slice(&1u64.to_le_bytes());
+        part.extend_from_slice(&[7u8; 16]);
+        part.resize(PAYLOAD_ALIGNMENT as usize + 32, 8);
+        let part_path = dir.path().join("demo.part");
+        std::fs::write(&part_path, &part).unwrap();
+        let model = model_files(&path).unwrap();
+        assert_eq!(model.shards.len(), 2);
+        assert_eq!(model.facts.data_bytes, 48);
+        part.truncate(part.len() - 1);
+        std::fs::write(&part_path, part).unwrap();
+        assert!(model_files(&path).is_err(), "a truncated continuation must not register");
+    }
+
+    #[test]
+    fn import_rejects_a_different_executable_in_the_same_slot_and_reimport_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let exe_a = a.join("ninfer-serve.exe");
+        let exe_b = b.join("ninfer-serve.exe");
+        std::fs::write(&exe_a, b"A").unwrap();
+        std::fs::write(&exe_b, b"B").unwrap();
+        let adapter = NinferAdapter::new(Library::new(dir.path().join("library")));
+        let found_a = found_from_exe(&exe_a, "test").unwrap();
+        let found_b = found_from_exe(&exe_b, "test").unwrap();
+        let sink = crate::adapter::NoProgress;
+        let first = adapter.import(&found_a, &sink).unwrap();
+        let again = adapter.import(&found_a, &sink).unwrap();
+        assert_eq!(again, first);
+        assert!(matches!(adapter.import(&found_b, &sink), Err(Error::ImportConflict(_))));
+        assert_eq!(crate::engine_build::installed_from(&first.root).unwrap().server_exe, first.server_exe);
+        assert_eq!(std::fs::read(&exe_a).unwrap(), b"A");
+        assert_eq!(std::fs::read(&exe_b).unwrap(), b"B");
+    }
+
+    #[test]
+    fn explicit_devices_use_cuda_ordinals_and_match_the_gpu_plan() {
+        let hw = mixed_hardware();
+        let adapter = NinferAdapter::new(Library::new(std::env::temp_dir()));
+        let p = prepared_with(Tuning { devices: Some(Devices::Cards(vec![1])), ..Default::default() }, Vec::new());
+        let caps = full_caps(false);
+        let spec = adapter.launch_spec_with(&p, &preset(PresetId::Balanced), &caps, true, true, &hw);
+        let plan = device_binding(&hw, &p.options, &caps).2;
+        assert_eq!(value_after(&spec.args, "--device").as_deref(), Some("0"), "the second overall card is the first NVIDIA card");
+        assert_eq!(plan.effective.indices, [1]);
+        assert_eq!(plan.args, ["--device", "0"]);
+
+        let p = prepared_with(Tuning { devices: Some(Devices::Cards(vec![1, 2])), ..Default::default() }, Vec::new());
+        let spec = adapter.launch_spec_with(&p, &preset(PresetId::Balanced), &caps, true, true, &hw);
+        let plan = device_binding(&hw, &p.options, &caps).2;
+        assert_eq!(value_after(&spec.args, "--devices").as_deref(), Some("0,1"));
+        assert_eq!(plan.effective.indices, [1, 2]);
+        assert_eq!(plan.args, ["--devices", "0,1"]);
+    }
+
+    #[test]
+    fn unsupported_multicard_spread_keeps_all_cards_visible_and_is_not_hidden() {
+        let hw = mixed_hardware();
+        let mut caps = full_caps(false);
+        caps.flags.remove("--devices");
+        let options = LaunchOptions {
+            tuning: Tuning { devices: Some(Devices::Cards(vec![1, 2])), ..Default::default() },
+            ..Default::default()
+        };
+        let (args, env, plan) = device_binding(&hw, &options, &caps);
+        assert!(!args.iter().any(|a| a == "--device" || a == "--devices"));
+        assert_eq!(env.iter().find(|(k, _)| k == "CUDA_VISIBLE_DEVICES").map(|(_, v)| v.as_str()), Some("0,1"));
+        assert!(plan.unknown.is_some());
+        assert!(plan.notes.iter().any(|n| n.contains("not collapsed")));
     }
 }

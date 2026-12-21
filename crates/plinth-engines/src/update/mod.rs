@@ -556,10 +556,10 @@ impl Updater {
     // ---- checking ------------------------------------------------------------------------
 
     /// One answer per engine, in the order llama.cpp, Strata, PolyStrata, Basalt. Never fails: a
-    /// problem is written into the entry.
+    /// problem is written into the entry. NInfer is used in place and is not part of the update list.
     pub fn check_all(&self, force: bool) -> Vec<EngineUpdateInfo> {
         if force { self.clear_check_cache(); }
-        EngineId::ALL.iter().map(|e| self.check_one(*e, force)).collect()
+        EngineId::ALL.iter().filter(|e| **e != EngineId::Ninfer).map(|e| self.check_one(*e, force)).collect()
     }
 
     pub fn check(&self, engine: EngineId, force: bool) -> EngineUpdateInfo {

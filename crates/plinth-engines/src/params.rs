@@ -272,10 +272,16 @@ fn apply_ninfer_caps(v: &mut [ParamSpec], facts: &Facts) {
             "tuning.ninfer_mtp_attention_window" => Some("--mtp-attention-window"),
             _ => None,
         };
-        if flag.is_some_and(|f| !caps.has(f)) {
-            p.supported = false;
-            p.why_not = "engine_has_no_option";
-            p.default = Value::Null;
+        if let Some(flag) = flag {
+            if !caps.probed {
+                p.supported = false;
+                p.why_not = "build_capabilities_unknown";
+                p.default = Value::Null;
+            } else if !caps.has(flag) {
+                p.supported = false;
+                p.why_not = "engine_has_no_option";
+                p.default = Value::Null;
+            }
         }
     }
     if !caps.kv_dtypes.is_empty() {
@@ -338,19 +344,18 @@ pub fn supported_fields(engine: EngineId, strata_native: bool) -> Vec<String> {
     Tuning::supported(engine, strata_native).iter().map(|f| format!("tuning.{f}")).collect()
 }
 
-/// What the catalog can say about `engine` for `model`: the facts the shared judge reads (the build that would start it
-/// and the model's own metadata). For NInfer, the installed executable's `--help` is probed (cached per build) to learn
-/// which optional flags it carries; no card is touched. A model that cannot be read, or an engine with nothing to read,
-/// gets the empty facts — which is "unknown", never a refusal.
-pub fn facts_for(engine: EngineId, lib: &crate::library::Library, model: Option<&crate::types::ModelFiles>) -> Facts {
+/// What the catalog can say about `engine` for `model`: the facts the shared judge reads and
+/// the selected build's cached capabilities. Catalog reads never run an executable; a cache
+/// miss is "unknown", never a successful probe of whichever build happened to sort first.
+pub fn facts_for(engine: EngineId, lib: &crate::library::Library, model: Option<&crate::types::ModelFiles>, build: Option<&crate::types::BuildRef>) -> Facts {
     match (engine, model) {
         (EngineId::Basalt, Some(m)) => crate::basalt::kv_facts_of(lib, m),
         (EngineId::Ninfer, m) => {
-            let caps = crate::engine_build::installed_builds(lib, EngineId::Ninfer)
-                .into_iter()
-                .next()
-                .map(|b| crate::ninfer::discover_for_build(&b, true))
-                .unwrap_or_default();
+            let installed = crate::engine_build::installed_builds(lib, EngineId::Ninfer);
+            let selected = build
+                .and_then(|wanted| installed.iter().find(|b| b.build.version == wanted.version && b.build.backend == wanted.backend).cloned())
+                .or_else(|| installed.into_iter().next());
+            let caps = selected.map(|b| crate::ninfer::discover_for_build(&b, false)).unwrap_or_default();
             let (has_vision, has_mtp) = m.map(crate::ninfer::model_components).unwrap_or((false, false));
             Facts { ninfer: Some(kvsupport::NinferFacts { caps, has_vision, has_mtp }), ..Default::default() }
         }
@@ -596,5 +601,45 @@ mod tests {
         assert!(of(&found, "tuning.ninfer_vision").supported);
         assert_eq!(of(&found, "tuning.ninfer_vision").group, "basics");
         assert!(of(&found, "tuning.ninfer_vision_residency").supported);
+    }
+
+    #[test]
+    fn ninfer_catalog_uses_the_selected_build_cache_and_never_probes_on_a_miss() {
+        use crate::adapter::EngineAdapter;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        for name in ["ninfer-serve-86.exe", "ninfer-serve-120a.exe", "ninfer-serve-89.exe"] {
+            std::fs::write(source.join(name), b"not runnable: a catalog read must not execute this").unwrap();
+        }
+        let adapter = crate::ninfer::NinferAdapter::new(crate::library::Library::new(dir.path().join("library")))
+            .with_scan_dir(source.clone(), "test");
+        let found = adapter.discover_existing_readonly();
+        let sink = crate::adapter::NoProgress;
+        let first = adapter.import(found.iter().find(|f| f.version == "86").unwrap(), &sink).unwrap();
+        let second = adapter.import(found.iter().find(|f| f.version == "120a").unwrap(), &sink).unwrap();
+        let missing = adapter.import(found.iter().find(|f| f.version == "89").unwrap(), &sink).unwrap();
+        let caps = |flag: &str, dtype: &str| crate::ninfer::Capabilities {
+            probed: true,
+            flags: [flag, "--max-context", "--kv-dtype"].into_iter().map(str::to_string).collect(),
+            kv_dtypes: vec![dtype.into()],
+            ..Default::default()
+        };
+        crate::ninfer::remember_for_test(&first, &caps("--device", "bf16"));
+        crate::ninfer::remember_for_test(&second, &caps("--disk-kv-path", "fp8"));
+
+        let lib = adapter.library();
+        let facts = facts_for(EngineId::Ninfer, lib, None, Some(&second.build));
+        assert!(facts.ninfer.as_ref().unwrap().caps.has("--disk-kv-path"));
+        assert!(!facts.ninfer.as_ref().unwrap().caps.has("--device"));
+        assert_eq!(facts.ninfer.as_ref().unwrap().caps.kv_dtypes, ["fp8"]);
+        let selected = catalog_with(EngineId::Ninfer, false, &facts);
+        assert!(of(&selected, "tuning.ninfer_disk_kv_path").supported);
+
+        let facts = facts_for(EngineId::Ninfer, lib, None, Some(&missing.build));
+        assert!(!facts.ninfer.as_ref().unwrap().caps.probed, "a miss must stay unknown");
+        let unknown = catalog_with(EngineId::Ninfer, false, &facts);
+        assert_eq!(of(&unknown, "context").why_not, "build_capabilities_unknown");
+        assert_eq!(of(&unknown, "tuning.ninfer_vision").why_not, "build_capabilities_unknown");
     }
 }

@@ -1890,7 +1890,7 @@ pub(super) fn pick_sample(handle: &AppHandle) -> Option<PathBuf> {
 /// "Use this build": bring a build found in one of the engine folders into the library (a hard link, or an in-place
 /// reference when it is on another disk), run the same start-up test an update runs, and make it the active build only
 /// when the test passed. The folder the build came from is never moved or changed.
-pub async fn use_found(app: &Arc<App>, handle: AppHandle, engine: String, root: String, sample: Option<PathBuf>, health_only: bool) -> Result<Value, String> {
+pub async fn use_found(app: &Arc<App>, handle: AppHandle, engine: String, root: String, exe: Option<String>, sample: Option<PathBuf>, health_only: bool) -> Result<Value, String> {
     let id: EngineId = engine.parse().map_err(|_| errors::err(Code::InvalidRequest, &[("detail", json!(format!("unknown engine {engine:?}")))]) )?;
     {
         let inst = app.instance.lock().unwrap();
@@ -1900,22 +1900,25 @@ pub async fn use_found(app: &Arc<App>, handle: AppHandle, engine: String, root: 
     }
     let library = app.library_root().await;
     let app2 = app.clone();
-    tokio::task::spawn_blocking(move || use_found_blocking(&app2, &handle, id, &library, &root, sample, health_only))
+    tokio::task::spawn_blocking(move || use_found_blocking(&app2, &handle, id, &library, &root, exe.as_deref(), sample, health_only))
         .await
         .map_err(|e| errors::err(Code::LibImportPanic, &[("detail", json!(e.to_string()))]))?
         .map_err(|e| e.plain())
 }
 
-fn use_found_blocking(app: &Arc<App>, handle: &AppHandle, id: EngineId, library: &Path, root: &str, sample: Option<PathBuf>, health_only: bool) -> Result<Value, UiErr> {
+fn matching_found_build(found: Vec<FoundBuild>, root: &str, exe: Option<&str>) -> Option<FoundBuild> {
+    found.into_iter().find(|f| {
+        same_dir(&f.root, Path::new(root)) && exe.is_none_or(|path| f.server_exe == Path::new(path))
+    })
+}
+
+fn use_found_blocking(app: &Arc<App>, handle: &AppHandle, id: EngineId, library: &Path, root: &str, exe: Option<&str>, sample: Option<PathBuf>, health_only: bool) -> Result<Value, UiErr> {
     let lib = EngLibrary::new(library);
     let a: Arc<dyn EngineAdapter> = match id {
         EngineId::LlamaCpp => Arc::new(scan_adapter(app, library, true)),
         other => qeng::make_with_scan(app, library, other, true)?,
     };
-    let found = a
-        .discover_existing_readonly()
-        .into_iter()
-        .find(|f| same_dir(&f.root, Path::new(root)))
+    let found = matching_found_build(a.discover_existing_readonly(), root, exe)
         .ok_or_else(|| UiErr::of(Coded::new(Code::EngineFoundNone).with("engine", id.label()).path("path", Path::new(root))))?;
     let before = a.installed();
     let previous = plinth_engines::active::read(&lib, id).map(|p| p.active).or_else(|| before.first().map(plinth_engines::active::dir_name));
@@ -1993,6 +1996,26 @@ fn use_found_blocking(app: &Arc<App>, handle: &AppHandle, id: EngineId, library:
 mod tests {
     use super::*;
     use plinth_engines::{strata::StrataAdapter, CacheType, Drafting};
+
+    #[test]
+    fn desktop_import_selects_the_second_ninfer_executable_in_one_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        let first_exe = source.join("ninfer-serve-86.exe");
+        let second_exe = source.join("ninfer-serve-120a.exe");
+        std::fs::write(&first_exe, b"first").unwrap();
+        std::fs::write(&second_exe, b"second").unwrap();
+        let adapter = plinth_engines::ninfer::NinferAdapter::new(EngLibrary::new(dir.path().join("library")))
+            .with_scan_dir(source.clone(), "test");
+        let found = adapter.discover_existing_readonly();
+        assert_eq!(found.len(), 2);
+        let chosen = matching_found_build(found, &source.to_string_lossy(), Some(&second_exe.to_string_lossy())).unwrap();
+        assert_eq!(chosen.server_exe, second_exe);
+        let installed = adapter.import(&chosen, &plinth_engines::adapter::NoProgress).unwrap();
+        assert_eq!(installed.server_exe, second_exe);
+        assert_eq!(installed.build.version, "120a");
+    }
 
     #[test]
     fn the_parameters_screen_options_become_the_launch_tuning_and_an_empty_one_adds_nothing() {

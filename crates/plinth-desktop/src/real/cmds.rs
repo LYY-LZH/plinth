@@ -396,6 +396,9 @@ pub struct UseFoundReq {
     health_only: bool,
     engine: String,
     root: String,
+    /// Exact executable inside root when one folder contains several NInfer builds.
+    #[serde(default)]
+    exe: Option<String>,
 }
 
 /// Bring a build found in one of the engine folders into the library and use it, if its start-up test passes.
@@ -405,7 +408,7 @@ pub async fn engine_use_found(app: A<'_>, handle: AppHandle, req: UseFoundReq) -
         let Some(path) = engine::pick_sample(&handle) else { return Ok(serde_json::json!({"cancelled": true})); };
         Some(path)
     } else { None };
-    engine::use_found(app.inner(), handle, req.engine, req.root, sample, req.health_only).await
+    engine::use_found(app.inner(), handle, req.engine, req.root, req.exe, sample, req.health_only).await
 }
 
 /// Marks a task finished when its future ends, whichever way it ends.

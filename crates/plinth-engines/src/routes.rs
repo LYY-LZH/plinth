@@ -121,7 +121,7 @@ pub(crate) async fn handle(me: &Arc<Inner>, method: &str, sub: &str, query: &str
                         None => crate::kvsupport::Facts::default(),
                         Some(m) => match crate::modelmeta::resolve_launch(&lib, &m, None, false) {
                             Ok(launch) => match crate::types::ModelFiles::open(&launch.model_path) {
-                                Ok(files) => crate::params::facts_for(id, &lib, Some(&files)),
+                                Ok(files) => crate::params::facts_for(id, &lib, Some(&files), launch.options.build.as_ref()),
                                 Err(_) => crate::kvsupport::Facts::default(),
                             },
                             Err(_) => crate::kvsupport::Facts::default(),

@@ -323,10 +323,129 @@ pub fn discover_for_build(build: &InstalledBuild, probe: bool) -> Capabilities {
     caps
 }
 
+const PROBE_STREAM_LIMIT: usize = 1024 * 1024;
+
+fn drain_probe_stream<R: std::io::Read + Send + 'static>(stream: R, is_stdout: bool, tx: std::sync::mpsc::Sender<(bool, Vec<u8>)>) {
+    std::thread::spawn(move || {
+        let mut reader = stream;
+        let mut sent = 0usize;
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    // Keep draining after the memory cap so a noisy child cannot block on a
+                    // full pipe. At most PROBE_STREAM_LIMIT bytes per stream enter the channel.
+                    if sent < PROBE_STREAM_LIMIT {
+                        let count = n.min(PROBE_STREAM_LIMIT - sent);
+                        if tx.send((is_stdout, buf[..count].to_vec())).is_err() {
+                            break;
+                        }
+                        sent += count;
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn stop_probe_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        let mut taskkill = std::process::Command::new("taskkill");
+        taskkill.args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        use std::os::windows::process::CommandExt;
+        taskkill.creation_flags(0x0800_0000);
+        let _ = taskkill.status();
+    }
+    #[cfg(unix)]
+    {
+        // run_probe puts the child in a new process group, so a timeout also closes pipes
+        // inherited by descendants instead of leaving reader threads stuck on EOF.
+        let _ = std::process::Command::new("kill").args(["-KILL", &format!("-{}", child.id())]).status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn run_probe(cmd: &mut std::process::Command, timeout: Duration) -> Option<String> {
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::Instant;
+
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Some(out) = child.stdout.take() {
+        drain_probe_stream(out, true, tx.clone());
+    }
+    if let Some(err) = child.stderr.take() {
+        drain_probe_stream(err, false, tx.clone());
+    }
+    drop(tx);
+    let start = Instant::now();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let mut lengths = [0usize; 2];
+    let mut collect = |stdout: bool, bytes: Vec<u8>| {
+        let index = usize::from(!stdout);
+        let target = if stdout { &mut out } else { &mut err };
+        let remaining = PROBE_STREAM_LIMIT.saturating_sub(target.len());
+        target.extend_from_slice(&bytes[..bytes.len().min(remaining)]);
+        lengths[index] += bytes.len();
+    };
+    let status = loop {
+        while let Ok((stdout, bytes)) = rx.try_recv() {
+            collect(stdout, bytes);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() < timeout => match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok((stdout, bytes)) => collect(stdout, bytes),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => std::thread::sleep(Duration::from_millis(5)),
+            },
+            Ok(None) | Err(_) => {
+                stop_probe_tree(&mut child);
+                return None;
+            }
+        }
+    };
+    // A child may exit while a descendant still owns either pipe. Collect a short final
+    // grace period only; never join the readers and wait for an EOF that may never arrive.
+    let grace = Instant::now();
+    loop {
+        if grace.elapsed() >= Duration::from_millis(100) {
+            break;
+        }
+        match rx.recv_timeout(Duration::from_millis(10)) {
+            Ok((stdout, bytes)) => collect(stdout, bytes),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    if !status.success() || lengths.iter().any(|n| *n > PROBE_STREAM_LIMIT) {
+        return None;
+    }
+    out.extend_from_slice(&err);
+    let text = String::from_utf8_lossy(&out).into_owned();
+    (!text.trim().is_empty()).then_some(text)
+}
+
 fn ask_help(exe: &Path) -> Option<String> {
     plinth_runtime::dialogs::no_system_error_dialogs();
     let mut cmd = std::process::Command::new(exe);
-    cmd.arg("--help").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    cmd.arg("--help");
     if !cfg!(windows) {
         if let Some(dir) = exe.parent() {
             let mut dirs = vec![dir.to_path_buf()];
@@ -341,38 +460,20 @@ fn ask_help(exe: &Path) -> Option<String> {
     if let Some(dir) = exe.parent() {
         cmd.current_dir(dir);
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let mut child = cmd.spawn().ok()?;
-    let (mut out, mut err) = (child.stdout.take(), child.stderr.take());
-    let reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(o) = out.as_mut() {
-            let _ = o.read_to_string(&mut s);
-        }
-        if let Some(e) = err.as_mut() {
-            let _ = e.read_to_string(&mut s);
-        }
-        s
-    });
-    let start = std::time::Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if start.elapsed() < Duration::from_secs(30) => std::thread::sleep(Duration::from_millis(50)),
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-            Err(_) => return None,
-        }
-    }
-    let text = reader.join().unwrap_or_default();
-    (!text.trim().is_empty()).then_some(text)
+    run_probe(&mut cmd, Duration::from_secs(30))
+}
+
+#[cfg(test)]
+pub(crate) fn remember_for_test(build: &InstalledBuild, caps: &Capabilities) {
+    let path = cache_path(&build.root, &build.server_exe);
+    let meta = std::fs::metadata(&build.server_exe).unwrap();
+    let record = ProbeFile {
+        exe: build.server_exe.clone(),
+        bytes: meta.len(),
+        modified_ns: modified_ns(&meta),
+        capabilities: caps.clone(),
+    };
+    std::fs::write(&path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
 }
 
 /// Scans an executable in chunks for every byte substring in `needles`.
@@ -430,5 +531,81 @@ mod tests {
         assert!(caps.has("--host-kv-mib"));
         assert!(!caps.has("--disk-kv-path"));
         assert!(!caps.kvmem_ring);
+    }
+
+    fn helper_command(mode: &str) -> std::process::Command {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "ninfer::discovery::tests::probe_helper", "--nocapture", "--test-threads=1"]);
+        command.env("PLINTH_NINFER_PROBE_HELPER", mode);
+        command
+    }
+
+    /// Child mode for process-level probe tests. The parent test runner never sets the variable.
+    #[test]
+    fn probe_helper() {
+        let Ok(mode) = std::env::var("PLINTH_NINFER_PROBE_HELPER") else { return };
+        match mode.as_str() {
+            "noisy" => {
+                println!("  --vision\n  --device N\n  --devices LIST");
+                for _ in 0..4096 {
+                    eprintln!("noise: {}", "x".repeat(60));
+                }
+            }
+            "delayed-eof" => {
+                println!("  --vision\n  --device N");
+                let _child = helper_command("hold").spawn().unwrap(); // inherits both pipes; dropping does not kill it
+            }
+            "hold" => std::thread::sleep(Duration::from_secs(4)),
+            "timeout" => std::thread::sleep(Duration::from_secs(30)),
+            "fail" => {
+                println!("  --vision");
+                std::process::exit(1);
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn noisy_stderr_is_drained_concurrently_without_blocking_stdout() {
+        let start = std::time::Instant::now();
+        let text = run_probe(&mut helper_command("noisy"), Duration::from_secs(15)).expect("the noisy probe should finish");
+        assert!(text.contains("--vision"));
+        assert!(start.elapsed() < Duration::from_secs(15));
+    }
+
+    #[test]
+    fn delayed_pipe_eof_does_not_hold_the_probe_past_process_exit() {
+        let start = std::time::Instant::now();
+        let text = run_probe(&mut helper_command("delayed-eof"), Duration::from_secs(15)).expect("stdout help was already produced");
+        assert!(text.contains("--vision"));
+        assert!(start.elapsed() < Duration::from_secs(2), "a descendant kept the pipes open: {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn deadline_and_failed_status_do_not_return_successful_help() {
+        let start = std::time::Instant::now();
+        assert!(run_probe(&mut helper_command("timeout"), Duration::from_millis(200)).is_none());
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(run_probe(&mut helper_command("fail"), Duration::from_secs(5)).is_none());
+    }
+
+    #[test]
+    fn failed_probe_does_not_write_a_capabilities_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("ninfer-serve.exe");
+        std::fs::write(&exe, b"not an executable").unwrap();
+        let build = crate::types::InstalledBuild {
+            build: crate::types::BuildRef { engine: crate::types::EngineId::Ninfer, version: "local".into(), backend: crate::types::Backend::Cuda13 },
+            root: dir.path().to_path_buf(),
+            bin_dir: dir.path().to_path_buf(),
+            server_exe: exe.clone(),
+            mode: crate::types::InstallMode::Referenced,
+            commit: None,
+            components: std::collections::BTreeMap::new(),
+        };
+        let caps = discover_for_build(&build, true);
+        assert!(!caps.probed);
+        assert!(known_for_build(&build).is_none());
+        assert!(!cache_path(&build.root, &exe).exists());
     }
 }

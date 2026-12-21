@@ -653,19 +653,27 @@ mod tests {
         assert_eq!(state.label(), "native_pack_unknown");
     }
 
-    /// A minimal NInfer v3 header with the given JSON header; only the 32-byte fixed header and its JSON are needed.
+    /// A minimal valid NInfer v3 entry with one byte of payload and the requested vision component.
     fn write_ninfer(path: &Path, vision: bool) {
         let header = if vision {
-            serde_json::json!({ "components": { "text": {}, "vision": { "config": {} } } })
+            serde_json::json!({
+                "components": {"text": {"config": {"model_type": "test"}}, "vision": {"config": {}}},
+                "objects": [{"id": "weights", "kind": "resource", "encoding": "raw", "offset": 0, "bytes": 1}],
+                "bindings": {}, "uses": [], "files": [{"path": null, "payload_bytes": 1}]
+            })
         } else {
-            serde_json::json!({ "components": { "text": {} } })
+            serde_json::json!({
+                "components": {"text": {"config": {"model_type": "test"}}},
+                "objects": [{"id": "weights", "kind": "resource", "encoding": "raw", "offset": 0, "bytes": 1}],
+                "bindings": {}, "uses": [], "files": [{"path": null, "payload_bytes": 1}]
+            })
         };
         let body = serde_json::to_vec(&header).unwrap();
-        let mut head = vec![0u8; 32];
-        head[..8].copy_from_slice(b"NINFER\0\x03");
-        head[8..16].copy_from_slice(&(body.len() as u64).to_le_bytes());
-        let mut bytes = head;
+        let mut bytes = vec![0u8; 32];
+        bytes[..8].copy_from_slice(b"NINFER\0\x03");
+        bytes[8..16].copy_from_slice(&(body.len() as u64).to_le_bytes());
         bytes.extend_from_slice(&body);
+        bytes.resize(4097, 0);
         std::fs::write(path, bytes).unwrap();
     }
 

@@ -71,7 +71,7 @@ export const api = {
   engineScanList: () => call('engine_scan_list'),
   engineScanAdd: (path) => call('engine_scan_add', { path }),
   engineScanRemove: (path) => call('engine_scan_remove', { path }),
-  engineUseFound: (engine, root, pick_sample = false, health_only = false) => call('engine_use_found', { engine, root, pick_sample, health_only }),
+  engineUseFound: (engine, root, pick_sample = false, health_only = false, exe = null) => call('engine_use_found', { engine, root, pick_sample, health_only, exe }),
   engineInstall: (engine, confirm = false) => call('engine_install', { engine, confirm }),
   engineInstallPlan: (engine) => call('engine_install_plan', { engine }),
   // The explicit official-folder check of a Basalt release folder (issue #281 follow-up 2). `engineOfficialOffer` fetches
