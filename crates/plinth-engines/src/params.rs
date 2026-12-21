@@ -651,6 +651,18 @@ mod tests {
         assert!(!absent.supported);
         assert_eq!(absent.why_not, "engine_has_no_option");
 
+        // The same non-active explicit selection survives preparation, not only the catalog facts.
+        let model_path = dir.path().join("demo.ninfer");
+        std::fs::write(&model_path, b"fixture").unwrap();
+        let model = crate::types::ModelFiles {
+            name: "demo".into(), shards: vec![model_path], total_bytes: 7, facts: Default::default(), companions: vec![],
+        };
+        let explicit_plan = adapter.plan(&model, &crate::types::LaunchOptions { build: Some(first.build.clone()), ..Default::default() }).unwrap();
+        assert_eq!(explicit_plan.build.build, first.build, "preparation keeps the explicit non-active build");
+        assert_eq!(adapter.prepare(&explicit_plan, &sink).unwrap().build.build, first.build);
+        let active_plan = adapter.plan(&model, &crate::types::LaunchOptions::default()).unwrap();
+        assert_eq!(active_plan.build.build, second.build, "without a pin preparation follows the active build");
+
         let facts = facts_for(EngineId::Ninfer, lib, None, Some(&missing.build));
         assert!(!facts.ninfer.as_ref().unwrap().caps.probed, "a miss must stay unknown");
         let unknown = catalog_with(EngineId::Ninfer, false, &facts);
