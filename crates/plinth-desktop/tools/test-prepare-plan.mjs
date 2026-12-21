@@ -563,6 +563,47 @@ test('a native pack with no usable build blocks Start before downloading but kee
   assert.equal(calls.find(([cmd]) => cmd === 'prepare_run')[1].mode, 'download_only');
 });
 
+test('Prepare uses the existing builds list: active default, explicit non-active build, missing build kept visible', async () => {
+  reset('ninfer');
+  S.engines = [
+    { id: 'ninfer', name: 'NInfer', installed: true, builds: [
+      { version: '120a', backend: 'cuda13', value: '120a-cuda13' },
+      { version: '86', backend: 'cuda13', value: '86-cuda13' },
+    ] },
+  ];
+  const withSelected = (req) => ({
+    ...planFor(req),
+    selected_build: { version: req.build ? req.build.split('-')[0] : '120a', backend: 'cuda13' },
+  });
+  planDelay = 0;
+  planMode = withSelected;
+  await prepare.render();
+  assert.match(prepareEl.innerHTML, /id="build"/, 'the Prepare page offers the build selector');
+  assert.match(prepareEl.innerHTML, /Active build \(default\)/, 'default is active');
+  assert.match(prepareEl.innerHTML, /120a · cuda13 \(active\)/, 'the active build is labelled');
+  assert.match(prepareEl.innerHTML, /86 · cuda13/, 'other installed builds are listed');
+  assert.equal(planCalls.at(-1).build, undefined, 'no explicit choice leaves the active build default');
+
+  planCalls.length = 0;
+  await prepare.onChange({ target: { id: 'build', value: '86-cuda13', disabled: false } });
+  await sleep(0);
+  await prepare.ensurePlan();
+  assert.equal(S.current.build, '86-cuda13', 'the explicit build is stored on the selection');
+  assert.equal(planCalls.length, 1, 'switching build clears the old plan and requests one new plan');
+  assert.equal(planCalls[0].build, '86-cuda13', 'the explicit non-active build reaches prepare_plan');
+  assert.equal(prepare.currentPlan().selected_build.version, '86', 'the shown plan belongs to the chosen build');
+  assert.match(prepareEl.innerHTML, /86 · cuda13/, 'the chosen build stays selected');
+
+  // A saved build that is gone must stay named and selected, never silently replaced by the active first one.
+  S.current = { ...S.current, build: 'gone-cuda13' };
+  prepare.invalidatePlan();
+  planCalls.length = 0;
+  await prepare.render();
+  await prepare.ensurePlan();
+  assert.match(prepareEl.innerHTML, /Selected build gone-cuda13 is not installed/, 'a missing saved build is shown explicitly');
+  assert.equal(planCalls.at(-1).build, 'gone-cuda13', 'a missing explicit build is still sent as the choice');
+});
+
 // Kept last: the location choice is page state that no reset of this file clears, so the test puts it back.
 test('a new source is planned for the same folder, and a new location keeps the source and the reused files', async () => {
   reset('llama_cpp');

@@ -24,7 +24,7 @@ let pendingUpdate = false;
 // field out, so a file that sets nothing starts exactly what Plinth would choose for this PC and engine.
 const T = {
   id: '', repo: '', file: '', entry: null, engine: 'llama_cpp', preset: 'balanced', alias: '', embedding: false,
-  vals: null, saved: '', probe: null, catalog: [], ninferCaps: null, loadedFor: '', file_: null, fingerprint: null, conflict: null, revision: null,
+  vals: null, saved: '', probe: null, catalog: [], ninferCaps: null, selectedBuild: '', loadedFor: '', file_: null, fingerprint: null, conflict: null, revision: null,
   keep: {}, touched: new Set(), busy: false, err: '', extraErr: '', q: '', path: '', fileOpen: false, advOpen: false,
 };
 
@@ -482,11 +482,12 @@ async function load() {
   T.vals.alias = T.file_?.alias || '';
   T.vals.embedding = !!T.file_?.embedding;
   T.saved = snapshot();
+  T.selectedBuild = '';
   await loadCatalog();
   if (request !== T.reading || model !== T.id || generation !== stateGeneration) return;
   const savedEngine = T.file_ ? (packEngine || fileEngine || '') : '';
   const selectedEngine = selectedEngineFor(T.id);
-  loadedSelection = selectedEngine;
+  loadedSelection = `${selectedEngine}|${previewBuildToken()}`;
   engineSwitchNote = null;
   engineConflict = savedEngine && selectedEngine && savedEngine !== selectedEngine ? { saved: savedEngine, selected: selectedEngine } : null;
   if (engineConflict) {
@@ -503,24 +504,31 @@ async function load() {
   if (request === T.reading) T.reading = null;
 }
 
+const previewBuildToken = () => `${buildQueryValue(S.current?.build)}|${buildQueryValue(S.instance?.build)}`;
+
+async function selectedBuildQuery() {
+  // Pass the explicit build selected for this launch through to catalog and fit so both describe the
+  // same build. A running instance owns the live preview; otherwise the Prepare selection (or active)
+  // applies, and an explicit missing build stays named so the backend reports unknown/no build.
+  const inst = instOf();
+  if (inst?.state === 'running' && inst.repo === T.repo && inst.file === T.file) {
+    const running = H.running?.engine === T.engine ? H.running : (await ask('GET', '/running').catch(() => null))?.running;
+    if (running?.engine === T.engine) return buildQueryValue(running.build);
+  }
+  if (S.current?.repo === T.repo && (!S.current?.file || S.current.file === T.file)) {
+    return buildQueryValue(S.current.build);
+  }
+  return '';
+}
+
 async function loadCatalog() {
   T.catalog = [];
   T.ninferCaps = null;
   T.owned = [];
   const model = T.id, generation = stateGeneration;
   try {
-    // Pass the explicit build selected for this launch through to the catalog so its cached
-    // capabilities decide the controls. A running (or pinned) instance may use another build
-    // than the active one; when nothing is pinned the backend uses the active build.
-    const inst = instOf();
-    let build = '';
-    if (inst?.state === 'running' && inst.repo === T.repo && inst.file === T.file) {
-      const running = H.running?.engine === T.engine ? H.running : (await ask('GET', '/running').catch(() => null))?.running;
-      if (running?.engine === T.engine) build = buildQueryValue(running.build);
-    }
-    if (!build && S.current?.repo === T.repo && (!S.current?.file || S.current.file === T.file)) {
-      build = buildQueryValue(S.current.build);
-    }
+    const build = await selectedBuildQuery();
+    T.selectedBuild = build;
     const q = `engine=${encodeURIComponent(T.engine)}&native=${nativeStrata() ? 'true' : 'false'}&model=${encodeURIComponent(T.id)}${build ? `&build=${encodeURIComponent(build)}` : ''}`;
     const r = await ask('GET', '/params/catalog', null, q);
     if (model !== T.id || generation !== stateGeneration) return;
@@ -539,7 +547,7 @@ function applyLoaded(r) {
   T.conflict = null;
   engineConflict = null;
   engineSwitchNote = null;
-  loadedSelection = selectedEngineFor(T.id);
+  loadedSelection = `${selectedEngineFor(T.id)}|${previewBuildToken()}`;
   if (r?.file) {
     T.preset = r.file.preset || T.preset;
     T.vals = fromFile(r.file);
@@ -1203,7 +1211,8 @@ export async function render() {
     return;
   }
   const selectedNow = selectedEngineFor(id);
-  if (T.id !== id || T.loadedFor !== id || loadedSelection !== selectedNow) { T.id = id; await load(); }
+  const selectionNow = `${selectedNow}|${previewBuildToken()}`;
+  if (T.id !== id || T.loadedFor !== id || loadedSelection !== selectionNow) { T.id = id; await load(); }
   if (T.reading || T.id !== id) return;
   if (engineConflict) {
     const k = engineConflict;
@@ -1230,7 +1239,7 @@ export async function render() {
   const busy = otherLive();
   const port = Number(inst?.port) || 0;
   const busyPort = Number(busy?.port) || 0;
-  const rep = fitNow(T.id, { engine: T.engine, context: v.ctx, tuning: tuningOf(v), extra_args: [...(v.extra_args || [])] });
+  const rep = fitNow(T.id, { engine: T.engine, context: v.ctx, tuning: tuningOf(v), extra_args: [...(v.extra_args || [])], ...(T.selectedBuild ? { build: T.selectedBuild } : {}) });
   const fv = fitText(rep), exr = extraRows(rep);
   const rc = rawBlocking(), conflicted = !!(T.problem || T.conflict), blocked = conflicted || rc.length > 0 || !!engineSwitchPending;
   const exists = !!T.file_ && !T.problem;
