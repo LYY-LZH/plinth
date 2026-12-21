@@ -24,7 +24,7 @@ let pendingUpdate = false;
 // field out, so a file that sets nothing starts exactly what Plinth would choose for this PC and engine.
 const T = {
   id: '', repo: '', file: '', entry: null, engine: 'llama_cpp', preset: 'balanced', alias: '', embedding: false,
-  vals: null, saved: '', probe: null, catalog: [], ninferCaps: null, selectedBuild: '', loadedFor: '', file_: null, fingerprint: null, conflict: null, revision: null,
+  vals: null, saved: '', probe: null, catalog: [], ninferCaps: null, selectedBuild: '', selectedBuildEngine: '', loadedFor: '', file_: null, fingerprint: null, conflict: null, revision: null,
   keep: {}, touched: new Set(), busy: false, err: '', extraErr: '', q: '', path: '', fileOpen: false, advOpen: false,
 };
 
@@ -483,6 +483,7 @@ async function load() {
   T.vals.embedding = !!T.file_?.embedding;
   T.saved = snapshot();
   T.selectedBuild = '';
+  T.selectedBuildEngine = '';
   await loadCatalog();
   if (request !== T.reading || model !== T.id || generation !== stateGeneration) return;
   const savedEngine = T.file_ ? (packEngine || fileEngine || '') : '';
@@ -505,33 +506,45 @@ async function load() {
 }
 
 const previewBuildToken = () => `${buildQueryValue(S.current?.build)}|${buildQueryValue(S.instance?.build)}`;
+const previewBuild = () => (T.selectedBuildEngine === T.engine ? T.selectedBuild : '');
+
+/** The selection's build only when that selection is for the engine and model being edited/started.
+ *  A build chosen for another engine is never forwarded; a same-engine missing build stays named. */
+function currentSelectionBuild() {
+  const cur = S.current;
+  if (!cur || cur.engine !== T.engine) return '';
+  if (cur.repo !== T.repo || (cur.file && cur.file !== T.file)) return '';
+  return buildQueryValue(cur.build);
+}
 
 async function selectedBuildQuery() {
   // Pass the explicit build selected for this launch through to catalog and fit so both describe the
-  // same build. A running instance owns the live preview; otherwise the Prepare selection (or active)
-  // applies, and an explicit missing build stays named so the backend reports unknown/no build.
+  // same build. A running instance owns the live preview; otherwise the Prepare selection for this
+  // same engine/model (or active) applies, and an explicit missing build stays named so the backend
+  // reports unknown/no build.
   const inst = instOf();
   if (inst?.state === 'running' && inst.repo === T.repo && inst.file === T.file) {
     const running = H.running?.engine === T.engine ? H.running : (await ask('GET', '/running').catch(() => null))?.running;
     if (running?.engine === T.engine) return buildQueryValue(running.build);
   }
-  if (S.current?.repo === T.repo && (!S.current?.file || S.current.file === T.file)) {
-    return buildQueryValue(S.current.build);
-  }
-  return '';
+  return currentSelectionBuild();
 }
 
 async function loadCatalog() {
   T.catalog = [];
   T.ninferCaps = null;
   T.owned = [];
-  const model = T.id, generation = stateGeneration;
+  T.selectedBuild = '';
+  T.selectedBuildEngine = '';
+  const model = T.id, generation = stateGeneration, engine = T.engine;
   try {
     const build = await selectedBuildQuery();
+    if (model !== T.id || generation !== stateGeneration || engine !== T.engine) return;
     T.selectedBuild = build;
+    T.selectedBuildEngine = engine;
     const q = `engine=${encodeURIComponent(T.engine)}&native=${nativeStrata() ? 'true' : 'false'}&model=${encodeURIComponent(T.id)}${build ? `&build=${encodeURIComponent(build)}` : ''}`;
     const r = await ask('GET', '/params/catalog', null, q);
-    if (model !== T.id || generation !== stateGeneration) return;
+    if (model !== T.id || generation !== stateGeneration || engine !== T.engine) return;
     T.owned = r?.owned_flags || [];
     T.catalog = r?.params || [];
     T.ninferCaps = T.engine === 'ninfer' ? (r?.ninfer_caps || null) : null;
@@ -1239,7 +1252,8 @@ export async function render() {
   const busy = otherLive();
   const port = Number(inst?.port) || 0;
   const busyPort = Number(busy?.port) || 0;
-  const rep = fitNow(T.id, { engine: T.engine, context: v.ctx, tuning: tuningOf(v), extra_args: [...(v.extra_args || [])], ...(T.selectedBuild ? { build: T.selectedBuild } : {}) });
+  const fitBuild = previewBuild();
+  const rep = fitNow(T.id, { engine: T.engine, context: v.ctx, tuning: tuningOf(v), extra_args: [...(v.extra_args || [])], ...(fitBuild ? { build: fitBuild } : {}) });
   const fv = fitText(rep), exr = extraRows(rep);
   const rc = rawBlocking(), conflicted = !!(T.problem || T.conflict), blocked = conflicted || rc.length > 0 || !!engineSwitchPending;
   const exists = !!T.file_ && !T.problem;
@@ -1570,7 +1584,7 @@ export const actions = {
     const busy = otherLive();
     if (busy) { T.err = t('params.start_over_other', { model: otherName(busy), port: Number(busy.port) || 0 }); bad(b); return render(); }
     if (!(await save())) { bad(b); return render(); }
-    const selectedBuild = T.selectedBuild || buildQueryValue(S.current?.build) || null;
+    const selectedBuild = previewBuild() || currentSelectionBuild() || null;
     try { await api.start(T.repo, T.file, T.engine, null, null, rowFor(T.id)?.revision, T.id, selectedBuild); go('workspace'); } catch (e) { T.err = e.message; bad(b, e.message); render(); }
   },
   async 'params-save-profile'(b) {

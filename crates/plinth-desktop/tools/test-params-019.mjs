@@ -69,7 +69,7 @@ globalThis.location = { hash: '#/models/downloaded' };
 const REPO = 'Qwen/Qwen3-8B-GGUF';
 const REV = 'main';
 // One file per scenario: the screen loads a model's file once and keeps it, so every test opens a model it alone uses.
-const FILES = ['Qwen3-8B-Q2_K.gguf', 'Qwen3-8B-Q3_K_S.gguf', 'Qwen3-8B-Q4_K_M.gguf', 'Qwen3-8B-Q5_K_M.gguf', 'Qwen3-8B-Q6_K.gguf', 'Qwen3-8B-Q8_0.gguf', 'Qwen3-8B-IQ4_XS.gguf', 'Qwen3-8B-Q4_0.gguf', 'Qwen3-8B-Q5_0.gguf', 'Qwen3-8B-Build-A.gguf', 'Qwen3-8B-Build-B.gguf'];
+const FILES = ['Qwen3-8B-Q2_K.gguf', 'Qwen3-8B-Q3_K_S.gguf', 'Qwen3-8B-Q4_K_M.gguf', 'Qwen3-8B-Q5_K_M.gguf', 'Qwen3-8B-Q6_K.gguf', 'Qwen3-8B-Q8_0.gguf', 'Qwen3-8B-IQ4_XS.gguf', 'Qwen3-8B-Q4_0.gguf', 'Qwen3-8B-Q5_0.gguf', 'Qwen3-8B-Build-A.gguf', 'Qwen3-8B-Build-B.gguf', 'Qwen3-8B-Build-C.gguf', 'Qwen3-8B-Build-D.gguf', 'Qwen3-8B-Build-E.gguf'];
 const ID = (f) => `${REPO}/${REV}/${f}`;
 const launchPath = (f) => `C:\\Users\\pc\\AppData\\Roaming\\Plinth\\params\\Qwen\\Qwen3-8B-GGUF\\main\\${f}.launch.json`;
 
@@ -820,6 +820,78 @@ test('Save and start without an explicit build keeps the original start request'
   const start = calls.find(([cmd]) => cmd === 'instance_start');
   assert.ok(start, 'Save and start requested instance_start');
   assert.equal(Object.hasOwn(start[1], 'build'), false, 'no explicit choice leaves the active build default and no build field');
+});
+
+test('keeping the saved llama.cpp engine does not forward a selected Basalt build to catalog, fit or Save and start', async () => {
+  const f = FILES[11];
+  const selected = { repo: REPO, file: f, engine: 'basalt', revision: REV, build: 'v0.7.4-cuda13' };
+  await open(f, { disk: launchFile(ID(f), { engine: 'llama_cpp' }), current: selected });
+  has('id="params-engine-conflict"', 'the saved llama.cpp engine conflicts with the selected Basalt engine');
+  calls.length = 0;
+  await params.actions['params-engine-keep']();
+  const hubCalls = (p) => calls.filter(([cmd, req]) => cmd === 'hub_call' && req.path === p);
+  assert.ok(hubCalls('/params/catalog').length > 0, 'the kept engine loaded its catalog');
+  assert.ok(hubCalls('/params/catalog').every(([, req]) => !String(req.query || '').includes('build=')), 'a Basalt build is not sent to the llama.cpp catalog');
+  assert.ok(hubCalls('/models/fit').length > 0, 'the kept engine fitted its preview');
+  assert.ok(hubCalls('/models/fit').every(([, req]) => !Object.hasOwn(req.body || {}, 'build')), 'a Basalt build is not sent to the llama.cpp fit');
+  calls.length = 0;
+  await params.actions['params-save-start'](btn());
+  const start = calls.find(([cmd]) => cmd === 'instance_start');
+  assert.ok(start, 'Save and start requested instance_start');
+  assert.equal(start[1].engine, 'llama_cpp');
+  assert.equal(Object.hasOwn(start[1], 'build'), false, 'keeping llama.cpp does not send the selected Basalt build');
+});
+
+test('switching Parameters to the selected Basalt engine keeps its build, and a missing same-engine build is not dropped', async () => {
+  const f = FILES[12];
+  await open(f, { disk: launchFile(ID(f), { engine: 'llama_cpp' }), current: { repo: REPO, file: f, engine: 'basalt', revision: REV, build: 'v0.7.4-cuda13' } });
+  calls.length = 0;
+  await params.actions['params-engine-switch']();
+  const hubCalls = (p) => calls.filter(([cmd, req]) => cmd === 'hub_call' && req.path === p);
+  assert.ok(hubCalls('/params/catalog').some(([, req]) => String(req.query || '').includes('build=v0.7.4-cuda13')), 'switching to Basalt previews its selected build');
+  assert.ok(hubCalls('/models/fit').some(([, req]) => req.body?.build === 'v0.7.4-cuda13'), 'switching to Basalt fits its selected build');
+  calls.length = 0;
+  await params.actions['params-save-start'](btn());
+  const start = calls.find(([cmd]) => cmd === 'instance_start');
+  assert.ok(start, 'Save and start requested instance_start');
+  assert.equal(start[1].engine, 'basalt');
+  assert.equal(start[1].build, 'v0.7.4-cuda13', 'the same-engine explicit build is forwarded');
+
+  const f2 = FILES[13];
+  await open(f2, { disk: launchFile(ID(f2), { engine: 'basalt' }), current: { repo: REPO, file: f2, engine: 'basalt', revision: REV, build: 'missing-cuda13' } });
+  const catalogs = calls.filter(([cmd, req]) => cmd === 'hub_call' && req.path === '/params/catalog');
+  assert.ok(catalogs.some(([, req]) => String(req.query || '').includes('build=missing-cuda13')), 'a missing same-engine build stays named in the catalog query');
+  const fits = calls.filter(([cmd, req]) => cmd === 'hub_call' && req.path === '/models/fit');
+  assert.ok(fits.some(([, req]) => req.body?.build === 'missing-cuda13'), 'a missing same-engine build stays named in fit');
+  calls.length = 0;
+  await params.actions['params-save-start'](btn());
+  const missingStart = calls.find(([cmd]) => cmd === 'instance_start');
+  assert.ok(missingStart, 'Save and start requested instance_start');
+  assert.equal(missingStart[1].engine, 'basalt');
+  assert.equal(missingStart[1].build, 'missing-cuda13', 'a missing explicit build is refused by the backend rather than silently dropped to active');
+});
+
+test('changing the selected engine drops an inherited build while same-engine build updates keep it', async () => {
+  const previous = { settings: S.settings, current: S.current, run: S.run };
+  try {
+    S.settings = { presets: {}, current_model: null, library_files: {} };
+    S.run = null;
+    S.current = { repo: REPO, file: FILES[0], engine: 'basalt', revision: REV, build: 'v0.7.4-cuda13' };
+    const changed = await store.setCurrent({ ...S.current, engine: 'llama_cpp' }, { loadCard: false, report: false });
+    assert.ok(changed.ok, 'engine switch saved');
+    assert.equal(S.current.engine, 'llama_cpp');
+    assert.equal(Object.hasOwn(S.current, 'build'), false, 'a build from the old engine is not inherited by the new engine');
+    const newBuild = await store.setCurrent({ ...S.current, engine: 'ninfer', build: '120a-cuda13' }, { loadCard: false, report: false });
+    assert.ok(newBuild.ok, 'new engine build saved');
+    assert.equal(S.current.build, '120a-cuda13');
+    const changedBuild = await store.setCurrent({ ...S.current, engine: 'ninfer', build: '86-cuda13' }, { loadCard: false, report: false });
+    assert.ok(changedBuild.ok, 'same-engine build update saved');
+    assert.equal(S.current.build, '86-cuda13', 'same-engine explicit non-active build stays');
+  } finally {
+    S.settings = previous.settings;
+    S.current = previous.current;
+    S.run = previous.run;
+  }
 });
 
 test('a non-reserved raw option may still win over its matching control', async () => {

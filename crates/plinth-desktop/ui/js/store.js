@@ -247,7 +247,11 @@ export const packEngineOfFile = (file) => NATIVE_PACK_ENGINE[/\.(strata|basalt|n
 export const withPackEngine = (sel) => {
   if (!sel || typeof sel !== 'object') return sel;
   const pack = packEngineOfFile(sel.file);
-  return pack && sel.engine !== pack ? { ...sel, engine: pack } : sel;
+  if (!pack || sel.engine === pack) return sel;
+  // A build chosen for the previous engine does not belong to the native pack's engine.
+  const next = { ...sel, engine: pack };
+  delete next.build;
+  return next;
 };
 
 /** The library row a selection names: only the row that holds the selection's own file id when the selection carries one
@@ -356,6 +360,12 @@ export async function setCurrent(sel, { loadCard = true, report = true } = {}) {
     delete sel.source;
   }
   sel = withPackEngine(sel);
+  // Changing the selected engine drops an inherited build from the old engine; an explicit new build
+  // for the new engine is kept, and same-engine build changes (including a missing saved build) stay.
+  if (S.current && sel && S.current.engine !== sel.engine && buildKeyOf(S.current.build) && buildKeyOf(S.current.build) === buildKeyOf(sel.build)) {
+    sel = { ...sel };
+    delete sel.build;
+  }
   const same = S.current && sel && S.current.repo === sel.repo && S.current.file === sel.file && S.current.engine === sel.engine && sameVersion(S.current, sel) && buildKeyOf(S.current.build) === buildKeyOf(sel.build) && (S.current.library_id || null) === (sel.library_id || null) && (S.current.source || null) === (sel.source || null);
   if (!same) await abandonRun();
   const ticket = ++currentWrite;
