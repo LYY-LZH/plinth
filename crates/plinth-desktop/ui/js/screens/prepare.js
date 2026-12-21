@@ -309,6 +309,9 @@ export function planHtml(plan) {
   const msChosen = planSource(plan) === 'modelscope';
   const hfLinks = msChosen && !plan.source_locked && !plan.smart_source_commit ? huggingFaceLinks(plan) : [];
   const fbName = hfLinks.length ? t('prepare.source_huggingface') : '';
+  // A native pack can have a start-only prerequisite (missing NInfer build) while Download Only
+  // stays available; show the refusal notice without turning plan.ok false.
+  const shownProblems = plan.problems?.length ? plan.problems : (plan.native_download?.start_problems || []);
   return `<dl class="stat-grid">
     ${plan.space ? `<div class="stat"><span class="t-meta">${t('prepare_space.remaining')}</span><b>${plan.space.unknown_size ? t('common.unknown') : fmtBytes(plan.space.remaining)}</b></div>
     <div class="stat"><span class="t-meta">${t('prepare_space.resumed')}</span><b>${fmtBytes(plan.space.resumed)}</b></div>` : `
@@ -331,7 +334,7 @@ export function planHtml(plan) {
   ${noticesHtml(plan)}
   ${plan.q4?.warnings?.length ? `<div class="notice">${ico('warning')}<span>${esc(msgText(plan.q4.warnings[0]))}</span></div>` : ''}
   ${plan.confirm?.required ? `<div class="notice">${ico('lock')}<span>${t('prepare.this_step_is_large_youll')}</span></div>` : ''}
-  ${plan.problems.length ? `<div class="notice">${ico('warning')}<div class="grow"><p class="t-item">${esc(msgText(plan.problems[0]))}</p><div class="chips">${plan.problems[0]?.code === 'qeng_ninfer_missing' ? `<button class="btn btn-primary sm" data-action="choose-engine">${ico('cpu', true)}${t('act.go_engines')}</button>` : `<button class="btn btn-primary sm" data-action="prep-focus-loc">${t('prepare.change_location')}</button><button class="btn btn-outline sm" data-action="goto" data-to="models/find">${t('prepare.choose_smaller_file')}</button>`}</div></div></div>` : ''}`;
+  ${shownProblems.length ? `<div class="notice">${ico('warning')}<div class="grow"><p class="t-item">${esc(msgText(shownProblems[0]))}</p><div class="chips">${shownProblems[0]?.code === 'qeng_ninfer_missing' ? `<button class="btn btn-primary sm" data-action="choose-engine">${ico('cpu', true)}${t('act.go_engines')}</button>` : `<button class="btn btn-primary sm" data-action="prep-focus-loc">${t('prepare.change_location')}</button><button class="btn btn-outline sm" data-action="goto" data-to="models/find">${t('prepare.choose_smaller_file')}</button>`}</div></div></div>` : ''}`;
 }
 
 export function volumeOptions(sel) {
@@ -503,6 +506,8 @@ export async function render() {
 function drawPlanPage(c, f, cur, run, busy, plan) {
   const focused = document.activeElement?.id === 'btn-run';
   const ready = isRunningSelection(cur);
+  const startProblems = plan?.native_download?.start_problems || [];
+  const nativeStartBlocked = startProblems.length > 0;
   const root = (plan?.library_root) || S.settings?.library_root;
   // The order the choices are listed in ([`plinth_engines::recommend`]): the plan's (made by the backend) or the card's. The last entry is
   // llama.cpp, labelled as the fallback, and each choice says why it is there.
@@ -532,7 +537,7 @@ function drawPlanPage(c, f, cur, run, busy, plan) {
       ${busy ? '' : spacePanel(plan)}
       <div class="chips">
         ${ready ? `<button class="btn btn-primary" id="btn-run" data-action="goto" data-to="chat">${ico('chat', true)}${t('studio.chat_now')}</button>`
-          : `<button class="btn btn-primary" id="btn-run" data-action="prep-run" data-mode="prepare_and_start" ${busy || !plan || !plan.ok ? 'aria-disabled="true"' : ''} ${P.loading && !plan ? 'disabled' : ''}>${ico('start', true)}${t('common.prepare_and_start')}</button>`}
+          : `<button class="btn btn-primary" id="btn-run" data-action="prep-run" data-mode="prepare_and_start" ${busy || !plan || !plan.ok || nativeStartBlocked ? 'aria-disabled="true"' : ''} ${P.loading && !plan ? 'disabled' : ''}>${ico('start', true)}${t('common.prepare_and_start')}</button>`}
         <button class="btn btn-outline" data-action="prep-run" data-mode="download_only" ${busy || !plan || !plan.ok ? 'aria-disabled="true"' : ''} ${P.loading && !plan ? 'disabled' : ''}>${ico('download', true)}${t('prepare.download_only')}</button>
         <button class="btn btn-ghost" data-action="goto" data-to="prepare/config">${ico('tuning', true)}${t('nav.parameters')}</button>
       </div>
@@ -540,7 +545,7 @@ function drawPlanPage(c, f, cur, run, busy, plan) {
       ${P.err ? errorBlock(P.errObj || { what: t('prepare.cant_build_a_plan_yet'), why: P.err, next: [{ label: t('common.choose_a_model'), action: 'choose-file' }] }, PLAN_ERROR_ACTIONS) : ''}
     </section>
     <section class="card" aria-labelledby="h-prev">
-      <header><h2 class="t-card" id="h-prev">${t('prepare.plan_preview')}</h2>${plan && !(plan.ok && run?.error?.step === 'launch') ? `<span class="badge ${plan.ok ? 'sage' : 'sand'}">${plan.ok ? t(ready ? 'downloads.server_running' : 'prepare.ready_to_start') : t(plan.problems?.[0]?.code === 'qeng_ninfer_missing' ? 'prepare.engine_missing' : 'prepare.not_enough_space')}</span>` : ''}</header>
+      <header><h2 class="t-card" id="h-prev">${t('prepare.plan_preview')}</h2>${plan && !(plan.ok && !nativeStartBlocked && run?.error?.step === 'launch') ? `<span class="badge ${plan.ok && !nativeStartBlocked ? 'sage' : 'sand'}">${plan.ok && !nativeStartBlocked ? t(ready ? 'downloads.server_running' : 'prepare.ready_to_start') : t((plan.problems?.[0] || startProblems[0])?.code === 'qeng_ninfer_missing' ? 'prepare.engine_missing' : 'prepare.not_enough_space')}</span>` : ''}</header>
       ${run ? `<div class="run-block">${runBlock(run)}</div>` : ''}
       ${partialsBlock()}
       ${nativePackBlock(plan)}

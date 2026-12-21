@@ -1070,7 +1070,12 @@ async fn plan_native_hub(app: &Arc<App>, root: &Path, hw: &plinth_runtime::Hardw
 }
 
 fn native_missing_engine_problems(id: plinth_engines::EngineId, install: &Value) -> Vec<Value> {
-    if id == plinth_engines::EngineId::Ninfer && install["launch_ready"].as_bool() != Some(true) {
+    // A discoverable build is preparable: qeng::run imports it after the pack download. Only
+    // refuse when neither an installed nor a discoverable build can launch the pack.
+    if id == plinth_engines::EngineId::Ninfer
+        && install["launch_ready"].as_bool() != Some(true)
+        && install["preparable"].as_bool() != Some(true)
+    {
         vec![Coded::new(Code::QengNinferMissing).with("engine", json!(id.label())).to_json()]
     } else {
         Vec::new()
@@ -1097,11 +1102,11 @@ async fn finish_native_plan(
     let big = Big { download_bytes: fetch, write_bytes: 0, target: root.to_path_buf(), ledger_root: root.to_path_buf(), free_bytes: free };
     let start_big = Big { download_bytes: fetch.saturating_add(engine_bytes), write_bytes: write, ..big.clone() };
     let problems = |b: &Big| b.refused().into_iter().chain(space.problem()).map(|c| c.to_json()).collect::<Vec<_>>();
-    // NInfer has no installer route: without an installed build neither a model download nor a
-    // launch can succeed. Surface that missing prerequisite as a plan problem, not only a badge.
+    // NInfer has no installer route: without a usable build a launch cannot succeed, so refuse
+    // Prepare+Start before any download. Download Only remains valid and keeps its own problems.
     let missing_engine = native_missing_engine_problems(id, &install);
-    let start_problems: Vec<Value> = missing_engine.iter().cloned().chain(problems(&start_big)).collect();
-    let problems: Vec<Value> = missing_engine.into_iter().chain(problems(&big)).collect();
+    let start_problems: Vec<Value> = missing_engine.into_iter().chain(problems(&start_big)).collect();
+    let problems: Vec<Value> = problems(&big);
     let key = app.next_id("plan");
     let pj = json!({
         "id": key, "repo": rep.repo, "file": file, "quant": id.label(), "engine": id.as_str(), "engine_name": id.label(),
@@ -2527,14 +2532,16 @@ mod tests {
     use plinth_engines::types::PresetId;
 
     #[test]
-    fn native_hub_plan_surfaces_a_missing_ninfer_build_before_download_or_start() {
-        let missing = json!({ "installed": false, "launch_ready": false, "selected_build": null });
+    fn native_hub_plan_refuses_only_unpreparable_ninfer_start_until_build_exists() {
+        let missing = json!({ "installed": false, "launch_ready": false, "preparable": false, "selected_build": null });
         let problems = native_missing_engine_problems(plinth_engines::EngineId::Ninfer, &missing);
         assert_eq!(problems.len(), 1);
         assert_eq!(problems[0]["code"], json!("qeng_ninfer_missing"));
         assert_eq!(problems[0]["params"]["engine"], json!("NInfer"));
-        let installed = json!({ "installed": true, "launch_ready": true, "selected_build": { "version": "120a" } });
+        let installed = json!({ "installed": true, "launch_ready": true, "preparable": true, "selected_build": { "version": "120a" } });
         assert!(native_missing_engine_problems(plinth_engines::EngineId::Ninfer, &installed).is_empty());
+        let discoverable = json!({ "installed": false, "launch_ready": false, "preparable": true, "selected_build": null });
+        assert!(native_missing_engine_problems(plinth_engines::EngineId::Ninfer, &discoverable).is_empty(), "a discoverable build is imported by qeng::run after download");
         assert!(native_missing_engine_problems(plinth_engines::EngineId::Strata, &missing).is_empty());
     }
 

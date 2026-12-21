@@ -541,6 +541,28 @@ test('a Windows default is one row for one folder, and a folder chosen earlier s
   assert.deepEqual(planCalls.map((r) => r.library_root), ['E:\\Models'], 'the plan is for the folder that was chosen');
 });
 
+test('a native pack with no usable build blocks Start before downloading but keeps Download Only', async () => {
+  reset('ninfer');
+  planDelay = 0;
+  planMode = (req) => ({
+    ...planFor(req),
+    native_download: {
+      start_problems: [{ code: 'qeng_ninfer_missing', params: { engine: 'NInfer' } }],
+      start_confirm: { required: false },
+    },
+    engine_install: { needed: true, label: 'NInfer', size_mb: 0, download_available: false, launch_ready: false, preparable: false },
+  });
+  await prepare.render();
+  assert.match(prepareEl.innerHTML, /NInfer has no usable build yet/, 'the missing-build notice is shown');
+  assert.match(prepareEl.innerHTML, /id="btn-run"[^>]*aria-disabled="true"/, 'Start is blocked visibly for a missing NInfer build');
+  assert.doesNotMatch(prepareEl.innerHTML, /data-mode="download_only"[^>]*aria-disabled/, 'Download Only stays enabled');
+  await assert.rejects(prepare.start('prepare_and_start'), /NInfer has no usable build yet/);
+  assert.equal(calls.filter(([cmd]) => cmd === 'prepare_run').length, 0, 'no download task was created for a refused Start');
+  await prepare.start('download_only');
+  assert.equal(calls.filter(([cmd]) => cmd === 'prepare_run').length, 1, 'Download Only still creates its task');
+  assert.equal(calls.find(([cmd]) => cmd === 'prepare_run')[1].mode, 'download_only');
+});
+
 // Kept last: the location choice is page state that no reset of this file clears, so the test puts it back.
 test('a new source is planned for the same folder, and a new location keeps the source and the reused files', async () => {
   reset('llama_cpp');
