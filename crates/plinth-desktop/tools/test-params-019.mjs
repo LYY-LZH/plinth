@@ -69,7 +69,7 @@ globalThis.location = { hash: '#/models/downloaded' };
 const REPO = 'Qwen/Qwen3-8B-GGUF';
 const REV = 'main';
 // One file per scenario: the screen loads a model's file once and keeps it, so every test opens a model it alone uses.
-const FILES = ['Qwen3-8B-Q2_K.gguf', 'Qwen3-8B-Q3_K_S.gguf', 'Qwen3-8B-Q4_K_M.gguf', 'Qwen3-8B-Q5_K_M.gguf', 'Qwen3-8B-Q6_K.gguf', 'Qwen3-8B-Q8_0.gguf', 'Qwen3-8B-IQ4_XS.gguf', 'Qwen3-8B-Q4_0.gguf', 'Qwen3-8B-Q5_0.gguf', 'Qwen3-8B-Build-A.gguf', 'Qwen3-8B-Build-B.gguf', 'Qwen3-8B-Build-C.gguf', 'Qwen3-8B-Build-D.gguf', 'Qwen3-8B-Build-E.gguf'];
+const FILES = ['Qwen3-8B-Q2_K.gguf', 'Qwen3-8B-Q3_K_S.gguf', 'Qwen3-8B-Q4_K_M.gguf', 'Qwen3-8B-Q5_K_M.gguf', 'Qwen3-8B-Q6_K.gguf', 'Qwen3-8B-Q8_0.gguf', 'Qwen3-8B-IQ4_XS.gguf', 'Qwen3-8B-Q4_0.gguf', 'Qwen3-8B-Q5_0.gguf', 'Qwen3-8B-Build-A.gguf', 'Qwen3-8B-Build-B.gguf', 'Qwen3-8B-Build-C.gguf', 'Qwen3-8B-Build-D.gguf', 'Qwen3-8B-Build-E.gguf', 'Qwen3-8B-Build-F.gguf', 'Qwen3-8B-Build-G.gguf'];
 const ID = (f) => `${REPO}/${REV}/${f}`;
 const launchPath = (f) => `C:\\Users\\pc\\AppData\\Roaming\\Plinth\\params\\Qwen\\Qwen3-8B-GGUF\\main\\${f}.launch.json`;
 
@@ -869,6 +869,81 @@ test('switching Parameters to the selected Basalt engine keeps its build, and a 
   assert.ok(missingStart, 'Save and start requested instance_start');
   assert.equal(missingStart[1].engine, 'basalt');
   assert.equal(missingStart[1].build, 'missing-cuda13', 'a missing explicit build is refused by the backend rather than silently dropped to active');
+});
+
+test('selecting Basalt with a build, going Back and switching again keeps the engine id and the explicit build', async () => {
+  const f = FILES[14];
+  const selected = { repo: REPO, file: f, engine: 'basalt', revision: REV, build: 'v0.7.4-cuda13' };
+  await open(f, { disk: launchFile(ID(f), { engine: 'llama_cpp' }), current: selected });
+  has('id="params-engine-conflict"', 'the saved llama.cpp engine conflicts with the selected Basalt engine');
+  has('Basalt engine', 'the conflict names the selected Basalt engine');
+  await params.actions['params-engine-switch']();
+  lacks('id="params-engine-conflict"', 'the first switch resolves the conflict');
+  await params.actions['params-engine-back']();
+  has('id="params-engine-conflict"', 'Back restores the conflict prompt');
+  has('Basalt engine', 'Back keeps the actual selected Basalt engine name');
+  lacks('basalt|v0.7.4-cuda13|', 'the cache identity token is not drawn as an engine id');
+  const hubCalls = (p) => calls.filter(([cmd, req]) => cmd === 'hub_call' && req.path === p);
+  const back = hubCalls('/params/catalog').at(-1);
+  assert.ok(back && String(back[1].query || '').includes('engine=llama_cpp&'), 'Back reloads the original engine catalog with the exact engine id');
+  assert.equal(String(back[1].query || '').includes('build='), false, 'Back does not inherit the Basalt build into the original engine catalog');
+  hub.dropFits();
+  hub.H.fitBusy.clear();
+  calls.length = 0;
+  await params.actions['params-engine-switch']();
+  const catalogs = hubCalls('/params/catalog');
+  assert.ok(catalogs.length > 0, 'the second switch requests the catalog');
+  assert.ok(catalogs.every(([, req]) => String(req.query || '').includes('engine=basalt&')), 'the catalog receives the exact Basalt engine id');
+  assert.ok(catalogs.every(([, req]) => !String(req.query || '').includes('%7C') && !String(req.query || '').includes('basalt|')), 'the catalog never receives the cache token as an engine id');
+  assert.ok(catalogs.some(([, req]) => String(req.query || '').includes('build=v0.7.4-cuda13')), 'the second switch keeps the selected Basalt build');
+  const fits = hubCalls('/models/fit');
+  assert.ok(fits.length > 0, 'the second switch fits its preview');
+  assert.ok(fits.every(([, req]) => req.body?.engine === 'basalt'), 'fit uses the exact Basalt engine id');
+  assert.ok(fits.some(([, req]) => req.body?.build === 'v0.7.4-cuda13'), 'fit keeps the selected Basalt build');
+  calls.length = 0;
+  await params.actions['params-save-start'](btn());
+  const start = calls.find(([cmd]) => cmd === 'instance_start');
+  assert.ok(start, 'Save and start requested instance_start');
+  assert.equal(start[1].engine, 'basalt', 'Save and start sends the exact Basalt engine id');
+  assert.equal(start[1].build, 'v0.7.4-cuda13', 'Save and start keeps the selected Basalt build');
+  assert.equal(saveCalls.at(-1)?.file?.engine, 'basalt', 'the saved launch file uses Basalt');
+});
+
+test('selecting Basalt without a build, going Back and switching again keeps the engine id and sends no build', async () => {
+  const f = FILES[15];
+  const selected = { repo: REPO, file: f, engine: 'basalt', revision: REV };
+  await open(f, { disk: launchFile(ID(f), { engine: 'llama_cpp' }), current: selected });
+  has('id="params-engine-conflict"', 'the saved llama.cpp engine conflicts with the selected Basalt engine');
+  has('Basalt engine', 'the conflict names the selected Basalt engine');
+  await params.actions['params-engine-switch']();
+  lacks('id="params-engine-conflict"', 'the first switch resolves the conflict');
+  await params.actions['params-engine-back']();
+  has('id="params-engine-conflict"', 'Back restores the conflict prompt');
+  has('Basalt engine', 'Back keeps the actual selected Basalt engine name');
+  lacks('basalt||', 'the cache identity token is not drawn as an engine id');
+  const hubCalls = (p) => calls.filter(([cmd, req]) => cmd === 'hub_call' && req.path === p);
+  const back = hubCalls('/params/catalog').at(-1);
+  assert.ok(back && String(back[1].query || '').includes('engine=llama_cpp&'), 'Back reloads the original engine catalog with the exact engine id');
+  assert.equal(String(back[1].query || '').includes('build='), false, 'Back does not inherit a build into the original engine catalog');
+  hub.dropFits();
+  hub.H.fitBusy.clear();
+  calls.length = 0;
+  await params.actions['params-engine-switch']();
+  const catalogs = hubCalls('/params/catalog');
+  assert.ok(catalogs.length > 0, 'the second switch requests the catalog');
+  assert.ok(catalogs.every(([, req]) => String(req.query || '').includes('engine=basalt&')), 'the catalog receives the exact Basalt engine id');
+  assert.ok(catalogs.every(([, req]) => !String(req.query || '').includes('build=')), 'the no-build control sends no build to the catalog');
+  const fits = hubCalls('/models/fit');
+  assert.ok(fits.length > 0, 'the second switch fits its preview');
+  assert.ok(fits.every(([, req]) => req.body?.engine === 'basalt'), 'fit uses the exact Basalt engine id');
+  assert.ok(fits.every(([, req]) => !Object.hasOwn(req.body || {}, 'build')), 'the no-build control sends no build to fit');
+  calls.length = 0;
+  await params.actions['params-save-start'](btn());
+  const start = calls.find(([cmd]) => cmd === 'instance_start');
+  assert.ok(start, 'Save and start requested instance_start');
+  assert.equal(start[1].engine, 'basalt', 'Save and start sends the exact Basalt engine id');
+  assert.equal(Object.hasOwn(start[1], 'build'), false, 'the no-build control sends no build to Save and start');
+  assert.equal(saveCalls.at(-1)?.file?.engine, 'basalt', 'the saved launch file uses Basalt');
 });
 
 test('changing the selected engine drops an inherited build while same-engine build updates keep it', async () => {

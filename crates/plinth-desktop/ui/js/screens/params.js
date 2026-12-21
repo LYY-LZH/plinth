@@ -39,7 +39,8 @@ const tuningSupport = () => TUNING_OF[!nativeStrata() || T.engine !== 'strata' ?
 // The saved launch file and the engine chosen for this exact model row can disagree (the selection moved on while the
 // file stayed). The page asks which one the person wants instead of silently drawing the old engine's parameters.
 let engineConflict = null;
-// The selection identity this page last loaded from S.current (currentId's exact-row rule), so a changed selection reloads once.
+// The selection cache identity this page last loaded from S.current (currentId's exact-row rule), so a changed
+// selection reloads once. It is `<actual engine>|<build tokens>`, never itself an engine ID.
 let loadedSelection = '';
 // Values deliberately not copied into a new engine's draft after the person chose to switch; shown, never dropped silently.
 let engineSwitchNote = null;
@@ -488,7 +489,7 @@ async function load() {
   if (request !== T.reading || model !== T.id || generation !== stateGeneration) return;
   const savedEngine = T.file_ ? (packEngine || fileEngine || '') : '';
   const selectedEngine = selectedEngineFor(T.id);
-  loadedSelection = `${selectedEngine}|${previewBuildToken()}`;
+  loadedSelection = selectionToken(selectedEngine);
   engineSwitchNote = null;
   engineConflict = savedEngine && selectedEngine && savedEngine !== selectedEngine ? { saved: savedEngine, selected: selectedEngine } : null;
   if (engineConflict) {
@@ -506,6 +507,7 @@ async function load() {
 }
 
 const previewBuildToken = () => `${buildQueryValue(S.current?.build)}|${buildQueryValue(S.instance?.build)}`;
+const selectionToken = (engine) => `${engine}|${previewBuildToken()}`;
 const previewBuild = () => (T.selectedBuildEngine === T.engine ? T.selectedBuild : '');
 
 /** The selection's build only when that selection is for the engine and model being edited/started.
@@ -560,7 +562,7 @@ function applyLoaded(r) {
   T.conflict = null;
   engineConflict = null;
   engineSwitchNote = null;
-  loadedSelection = `${selectedEngineFor(T.id)}|${previewBuildToken()}`;
+  loadedSelection = selectionToken(selectedEngineFor(T.id));
   if (r?.file) {
     T.preset = r.file.preset || T.preset;
     T.vals = fromFile(r.file);
@@ -1224,7 +1226,7 @@ export async function render() {
     return;
   }
   const selectedNow = selectedEngineFor(id);
-  const selectionNow = `${selectedNow}|${previewBuildToken()}`;
+  const selectionNow = selectionToken(selectedNow);
   if (T.id !== id || T.loadedFor !== id || loadedSelection !== selectionNow) { T.id = id; await load(); }
   if (T.reading || T.id !== id) return;
   if (engineConflict) {
@@ -1548,8 +1550,8 @@ export const actions = {
     commitNumbers(); stopRefresh();
     const model = T.id, oldFile = T.file_, generation = stateGeneration;
     const pending = engineSwitchPending = { model, generation };
-    const selected = loadedSelection;
-    engineConflict = selected && selected !== n.from ? { saved: n.from, selected } : null;
+    const selectedEngine = selectedEngineFor(T.id);
+    engineConflict = selectedEngine && selectedEngine !== n.from ? { saved: n.from, selected: selectedEngine } : null;
     engineSwitchNote = null;
     T.engine = n.from;
     T.vals = fromFile(T.file_);
@@ -1563,7 +1565,7 @@ export const actions = {
       return;
     }
     engineSwitchPending = null;
-    engineConflict = selected && selected !== n.from ? { saved: n.from, selected } : null;
+    engineConflict = selectedEngine && selectedEngine !== n.from ? { saved: n.from, selected: selectedEngine } : null;
     await render();
   },
   async 'params-save'(b) {
@@ -1640,7 +1642,7 @@ export const actions = {
       return;
     }
     engineSwitchPending = null;
-    loadedSelection = selected;
+    loadedSelection = selectionToken(selected);
     engineConflict = nextConflict;
     await render();
   },
