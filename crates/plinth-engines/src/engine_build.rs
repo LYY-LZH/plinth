@@ -398,21 +398,56 @@ pub fn parse_build_ref(engine: EngineId, text: &str) -> Option<BuildRef> {
     Some(BuildRef { engine, version: version.to_string(), backend })
 }
 
+enum ActivePointerState {
+    Absent,
+    Present(String),
+    Broken,
+}
+
+/// Reads `active.json` once. A file that exists but cannot be read or parsed is `Broken`, never `Absent`.
+fn active_pointer_state(lib: &Library, engine: EngineId) -> ActivePointerState {
+    let path = lib.engines_dir(engine).join("active.json");
+    match std::fs::read(&path) {
+        Ok(bytes) => match serde_json::from_slice::<crate::active::ActivePointer>(&bytes) {
+            Ok(pointer) => ActivePointerState::Present(pointer.active),
+            Err(_) => ActivePointerState::Broken,
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ActivePointerState::Absent,
+        Err(_) => ActivePointerState::Broken,
+    }
+}
+
+/// A build selection together with the pointer state from one read of `active.json`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BuildSelection {
+    pub build: Option<InstalledBuild>,
+    /// True only when `active.json` does not exist; a present but unreadable or unresolved pointer is false.
+    pub active_absent: bool,
+}
+
+/// Resolve an explicit choice or the active/first-installed default, reading `active.json` once so a
+/// caller can distinguish an absent pointer from a broken one consistently with the selected build.
+pub fn selected_build_state(lib: &Library, engine: EngineId, explicit: Option<&BuildRef>) -> BuildSelection {
+    let installed = installed_builds(lib, engine);
+    if let Some(wanted) = explicit {
+        return BuildSelection { build: installed.into_iter().find(|b| &b.build == wanted), active_absent: false };
+    }
+    match active_pointer_state(lib, engine) {
+        ActivePointerState::Present(active) => BuildSelection {
+            build: installed.into_iter().find(|b| crate::active::dir_name(b) == active),
+            active_absent: false,
+        },
+        ActivePointerState::Broken => BuildSelection { build: None, active_absent: false },
+        ActivePointerState::Absent => BuildSelection { build: installed.into_iter().next(), active_absent: true },
+    }
+}
+
 /// The build selected for `engine`. An explicit choice is matched exactly and a miss stays `None`
 /// (never another build). Without one, `active.json` is followed exactly: a pointer naming a missing
 /// build, or an unreadable pointer file, stays `None`; only a library with no active pointer keeps
 /// the old first-installed default. Catalog, fit, prepare and load all use this one rule.
 pub fn selected_build(lib: &Library, engine: EngineId, explicit: Option<&BuildRef>) -> Option<InstalledBuild> {
-    let installed = installed_builds(lib, engine);
-    if let Some(wanted) = explicit {
-        return installed.into_iter().find(|b| &b.build == wanted);
-    }
-    let pointer_path = lib.engines_dir(engine).join("active.json");
-    match crate::active::read(lib, engine) {
-        Some(pointer) => installed.into_iter().find(|b| crate::active::dir_name(b) == pointer.active),
-        None if pointer_path.exists() => None,
-        None => installed.into_iter().next(),
-    }
+    selected_build_state(lib, engine, explicit).build
 }
 
 /// What a load or fit without an explicit build should use.
@@ -428,16 +463,23 @@ pub enum DefaultBuildChoice {
 
 /// The default build choice shared by management `load` and `/models/fit` when the request names no build.
 /// For llama.cpp a library without an `active.json` must keep the adapter's hardware-aware selection rather
-/// than pin the first build in backend-rank order; an active pointer and explicit choices still pin exactly.
+/// than pin the first build in backend-rank order; for Strata it must keep the model-aware fallback to the
+/// build whose converted files are ready rather than pin the newest installation. An active pointer and
+/// explicit choices still pin exactly in both cases, and a broken pointer is never treated as absent.
 pub fn default_build_choice(lib: &Library, engine: EngineId) -> DefaultBuildChoice {
-    let pointer_exists = lib.engines_dir(engine).join("active.json").exists();
-    if engine == EngineId::LlamaCpp && !pointer_exists {
-        return DefaultBuildChoice::Unpinned;
+    let selection = selected_build_state(lib, engine, None);
+    if selection.active_absent {
+        if matches!(engine, EngineId::LlamaCpp | EngineId::Strata) {
+            return DefaultBuildChoice::Unpinned;
+        }
+        return match selection.build {
+            Some(build) => DefaultBuildChoice::Pinned(build.build),
+            None => DefaultBuildChoice::Unpinned,
+        };
     }
-    match selected_build(lib, engine, None) {
+    match selection.build {
         Some(build) => DefaultBuildChoice::Pinned(build.build),
-        None if pointer_exists => DefaultBuildChoice::MissingActive,
-        None => DefaultBuildChoice::Unpinned,
+        None => DefaultBuildChoice::MissingActive,
     }
 }
 
@@ -965,6 +1007,53 @@ mod tests {
         std::fs::write(dir.join("src/bin/basalt.exe"), b"exe").unwrap();
         write_engine_json(&dir, &ninfer, InstallMode::Downloaded, true).unwrap();
         assert_eq!(default_build_choice(&lib, EngineId::Ninfer), DefaultBuildChoice::Pinned(ninfer.build.clone()));
+    }
+
+    fn written_build(lib: &Library, engine: EngineId, version: &str, backend: Backend) -> BuildRef {
+        let build = BuildRef { engine, version: version.into(), backend };
+        let dir = lib.build_dir(engine, &build.dir_name());
+        std::fs::create_dir_all(dir.join("src/bin")).unwrap();
+        std::fs::write(dir.join("src/bin/basalt.exe"), b"exe").unwrap();
+        let mut m = meta();
+        m.build = build.clone();
+        write_engine_json(&dir, &m, InstallMode::Downloaded, true).unwrap();
+        build
+    }
+
+    #[test]
+    fn strata_default_load_leaves_the_ready_conversion_fallback_unpinned_without_changing_pins() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let old = written_build(&lib, EngineId::Strata, "0.1.74", Backend::Cuda13);
+        let new = written_build(&lib, EngineId::Strata, "0.1.75", Backend::Cuda13);
+        assert_eq!(installed_builds(&lib, EngineId::Strata).first().map(|b| &b.build), Some(&new));
+        assert_eq!(
+            default_build_choice(&lib, EngineId::Strata),
+            DefaultBuildChoice::Unpinned,
+            "no active pointer: Strata keeps the adapter's model-aware ready-conversion fallback"
+        );
+        // Explicit selections stay exact, installed or missing.
+        assert_eq!(selected_build(&lib, EngineId::Strata, Some(&old)).map(|b| b.build), Some(old.clone()));
+        assert_eq!(selected_build(&lib, EngineId::Strata, Some(&new)).map(|b| b.build), Some(new.clone()));
+        let missing = BuildRef { engine: EngineId::Strata, version: "0.1.99".into(), backend: Backend::Cuda13 };
+        assert!(selected_build(&lib, EngineId::Strata, Some(&missing)).is_none(), "a missing explicit build never falls back to another install");
+        // A valid active pointer remains an exact pin.
+        crate::active::write(&lib, EngineId::Strata, &old.dir_name(), Some(&new.dir_name()), "strata default test").unwrap();
+        assert_eq!(default_build_choice(&lib, EngineId::Strata), DefaultBuildChoice::Pinned(old.clone()));
+        // A broken pointer (missing build or unreadable file) stays MissingActive, never the unpinned fallback.
+        std::fs::remove_dir_all(lib.build_dir(EngineId::Strata, &old.dir_name())).unwrap();
+        assert_eq!(default_build_choice(&lib, EngineId::Strata), DefaultBuildChoice::MissingActive);
+        let state = selected_build_state(&lib, EngineId::Strata, None);
+        assert!(state.build.is_none() && !state.active_absent, "a pointer naming a missing build is present, not absent");
+        std::fs::write(lib.engines_dir(EngineId::Strata).join("active.json"), b"{broken").unwrap();
+        assert_eq!(default_build_choice(&lib, EngineId::Strata), DefaultBuildChoice::MissingActive);
+        let state = selected_build_state(&lib, EngineId::Strata, None);
+        assert!(state.build.is_none() && !state.active_absent, "an unreadable pointer is present, not absent");
+        // Other non-llama engines still pin the newest installed build when there is no pointer.
+        let poly_old = written_build(&lib, EngineId::Polystrata, "0.1.65", Backend::Cuda13);
+        let poly_new = written_build(&lib, EngineId::Polystrata, "0.1.66", Backend::Cuda13);
+        assert_eq!(selected_build(&lib, EngineId::Polystrata, Some(&poly_old)).map(|b| b.build), Some(poly_old.clone()));
+        assert_eq!(default_build_choice(&lib, EngineId::Polystrata), DefaultBuildChoice::Pinned(poly_new));
     }
 
     #[test]

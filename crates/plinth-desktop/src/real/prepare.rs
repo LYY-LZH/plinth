@@ -1124,6 +1124,11 @@ async fn plan_native_hub(app: &Arc<App>, root: &Path, hw: &plinth_runtime::Hardw
 }
 
 fn native_missing_engine_problems(id: plinth_engines::EngineId, install: &Value) -> Vec<Value> {
+    // An unresolved explicit build or active pointer is a start-only refusal: Download Only
+    // remains available, and Prepare+Start reports the original build refusal before downloading.
+    if let Some(problem) = install.get("selection_problem").filter(|v| !v.is_null()) {
+        return vec![problem.clone()];
+    }
     // A discoverable build is preparable: qeng::run imports it after the pack download. Only
     // refuse when neither an installed nor a discoverable build can launch the pack.
     if id == plinth_engines::EngineId::Ninfer
@@ -2604,6 +2609,21 @@ mod tests {
         let discoverable = json!({ "installed": false, "launch_ready": false, "preparable": true, "selected_build": null });
         assert!(native_missing_engine_problems(plinth_engines::EngineId::Ninfer, &discoverable).is_empty(), "a discoverable build is imported by qeng::run after download");
         assert!(native_missing_engine_problems(plinth_engines::EngineId::Strata, &missing).is_empty());
+        let selection_problem = Coded::new(Code::NoBuild).with("engine", json!("NInfer")).to_json();
+        let refused = json!({
+            "installed": false, "launch_ready": false, "preparable": false, "selected_build": null,
+            "selection_problem": selection_problem.clone(),
+        });
+        assert_eq!(
+            native_missing_engine_problems(plinth_engines::EngineId::Ninfer, &refused),
+            vec![selection_problem.clone()],
+            "an unresolved explicit build or broken pointer is kept as the start refusal only, without another NInfer problem"
+        );
+        assert_eq!(
+            native_missing_engine_problems(plinth_engines::EngineId::Strata, &refused),
+            vec![selection_problem],
+            "the start-only refusal is kept for every native pack engine"
+        );
     }
 
     #[test]

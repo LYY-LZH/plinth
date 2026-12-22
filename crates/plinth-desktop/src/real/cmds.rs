@@ -675,7 +675,7 @@ pub struct StartReq {
     build: Option<String>,
 }
 
-fn parse_start_build(engine: &str, file: &str, build: Option<&str>) -> Result<Option<plinth_engines::BuildRef>, String> {
+pub(super) fn parse_start_build(engine: &str, file: &str, build: Option<&str>) -> Result<Option<plinth_engines::BuildRef>, String> {
     match build.map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok(None),
         Some(text) => {
