@@ -857,8 +857,10 @@ async fn plan_inner(app: &Arc<App>, h: &AppHandle, mut req: PlanReq, selected_bu
                 adopt_live_hub_match(&root, &sel, selected_size, selected_sha.as_deref()).await
             };
             if let Some(adopted) = adopted {
-                // Explicit engine choices win: do not replace a different requested engine with an instance's.
-                if super::instance_adopt::engine_choice_allows(req.engine.as_deref(), &adopted.engine) {
+                // Explicit engine and build choices win: do not replace a different requested
+                // engine/build with an instance's recorded one.
+                if super::instance_adopt::engine_choice_allows(req.engine.as_deref(), &adopted.engine)
+                    && adoption_allows_selected_build(&root, &adopted, selected_build) {
                     // Bind the adoption approval to every live shard of the selected row. An
                     // incomplete split (for example a missing PLE-last part the Strata explicit
                     // table can pair, #356) is not adopted: it falls through to the ordinary plan
@@ -1062,6 +1064,32 @@ fn parse_plan_build(id: plinth_engines::EngineId, text: Option<&str>) -> Result<
             .map(Some)
             .ok_or_else(|| err(Code::NoBuild, &[("engine", json!(qeng::label(id)))])),
     }
+}
+
+/// The installed build a saved definition would actually use now. A pinned definition is
+/// resolved only when its exact build is installed; a follow-active definition uses the
+/// active build (or the first installed build when there is no active pointer).
+fn adopted_definition_build(root: &Path, adopted: &super::instance_adopt::AdoptMatch) -> Option<plinth_engines::BuildRef> {
+    let engine_ref: plinth_engines::instances::EngineRef = serde_json::from_value(adopted.config.get("engine")?.clone()).ok()?;
+    let lib = plinth_engines::Library::new(root);
+    let installed = plinth_engines::engine_build::installed_builds(&lib, engine_ref.id);
+    if engine_ref.follow_active {
+        installed.into_iter().next().map(|b| b.build)
+    } else {
+        let configured = engine_ref.configured_build()?;
+        installed.into_iter().find(|b| b.build == configured).map(|b| b.build)
+    }
+}
+
+/// An explicit Prepare build choice wins over instance adoption: a saved instance pinned to
+/// build A must not be adopted when build B of the same engine was selected. Falling through
+/// to the ordinary plan lets the selected build be honored (or its missing-build refusal be
+/// shown) without changing the saved instance.
+fn adoption_allows_selected_build(root: &Path, adopted: &super::instance_adopt::AdoptMatch, selected_build: Option<&str>) -> bool {
+    let Some(text) = selected_build.map(str::trim).filter(|s| !s.is_empty()) else { return true; };
+    let Some(engine) = qeng::engine_id(&adopted.engine) else { return false; };
+    let Some(wanted) = plinth_engines::engine_build::parse_build_ref(engine, text) else { return false; };
+    adopted_definition_build(root, adopted).as_ref() == Some(&wanted)
 }
 
 async fn plan_native_hub(app: &Arc<App>, root: &Path, hw: &plinth_runtime::HardwareProfile, facts: &plinth_engines::HardwareFacts, rep: &plinth_hub::ProbeReport, file: &str, pack: native_hub::Pack<'_>, selected_build: Option<&str>) -> Result<Value, String> {
@@ -2818,11 +2846,21 @@ mod tests {
     }
 
     fn put_saved_instance_for_test(root: &Path, alias: &str, library_id: &str, name: &str, size: u64, sha: Option<&str>) {
+        put_saved_engine_instance_for_test(
+            root, alias, library_id, name, size, sha,
+            plinth_engines::instances::EngineRef::new(plinth_engines::types::EngineId::LlamaCpp, "0.1.66", plinth_engines::types::Backend::Cuda13, None),
+        );
+    }
+
+    fn put_saved_engine_instance_for_test(
+        root: &Path, alias: &str, library_id: &str, name: &str, size: u64, sha: Option<&str>,
+        engine: plinth_engines::instances::EngineRef,
+    ) {
         let lib = plinth_engines::Library::new(root);
         let def = plinth_engines::instances::Instance::new(
             alias,
             None,
-            plinth_engines::instances::EngineRef::new(plinth_engines::types::EngineId::LlamaCpp, "0.1.66", plinth_engines::types::Backend::Cuda13, None),
+            engine,
             plinth_engines::instances::ModelRef {
                 sha256: sha.map(str::to_string),
                 library_id: library_id.to_string(),
@@ -2833,6 +2871,88 @@ mod tests {
             plinth_engines::instances::LaunchParams { preset: plinth_engines::types::PresetId::Balanced, ..Default::default() },
         );
         plinth_engines::instances::InstanceStore::new(&lib).put(&def).unwrap();
+    }
+
+    fn put_ninfer_build_for_test(root: &Path, version: &str, backend: Backend) {
+        let dir = root.join("engines").join("ninfer").join(format!("{version}-{}", backend.as_str()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ninfer-serve.exe"), format!("fixture {version} {backend:?}")).unwrap();
+        let meta = plinth_engines::engine_build::BuildMeta {
+            build: BuildRef { engine: plinth_engines::EngineId::Ninfer, version: version.into(), backend },
+            commit: None,
+            server_exe_rel: PathBuf::from("ninfer-serve.exe"),
+            linked_components: vec![], external_components: vec![], library_components: vec![],
+            imported_from: root.join("fixtures").join(version),
+        };
+        plinth_engines::engine_build::write_engine_json(&dir, &meta, plinth_engines::InstallMode::Referenced, false).unwrap();
+    }
+
+    fn put_local_model_for_test(root: &Path) -> (&'static str, u64, String) {
+        let dir = root.join("models/acme/build/main");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("model.gguf");
+        std::fs::write(&file, b"GGUF-build").unwrap();
+        ("acme/build/main/model.gguf", b"GGUF-build".len() as u64, plinth_core::hash::sha256_file(&file).unwrap().0)
+    }
+
+    fn saved_adopt_match_for_test(root: &Path, id: &str, size: u64, sha: &str) -> crate::real::instance_adopt::AdoptMatch {
+        let sel = crate::real::instance_adopt::resolve_selection_row(root, "acme/build", None, "model.gguf").expect("row resolves");
+        crate::real::instance_adopt::find_for_row(root, id, Some(size), Some(sha))
+            .unwrap_or_else(|| panic!("saved instance matches row {id} ({})", sel.library_id))
+    }
+
+    #[test]
+    fn an_explicit_build_choice_skips_a_saved_instance_pinned_to_another_build() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        put_ninfer_build_for_test(&root, "2025.1", Backend::Cuda13);
+        put_ninfer_build_for_test(&root, "2025.2", Backend::Cuda13);
+        let (id, size, sha) = put_local_model_for_test(&root);
+        put_saved_engine_instance_for_test(
+            &root, "saved-a", id, "model.gguf", size, Some(&sha),
+            plinth_engines::instances::EngineRef::new(plinth_engines::types::EngineId::Ninfer, "2025.1", Backend::Cuda13, None),
+        );
+        let adopted = saved_adopt_match_for_test(&root, id, size, &sha);
+        assert!(adoption_allows_selected_build(&root, &adopted, None), "no explicit choice keeps adopting the saved instance");
+        assert!(adoption_allows_selected_build(&root, &adopted, Some("2025.1-cuda13")), "the saved build still matches its own selection");
+        assert!(!adoption_allows_selected_build(&root, &adopted, Some("2025.2-cuda13")), "selecting another build must skip adoption instead of reusing build A");
+        assert!(!adoption_allows_selected_build(&root, &adopted, Some("not-a-build")), "an invalid explicit selection must not fall back to adoption");
+    }
+
+    #[test]
+    fn a_follow_active_saved_instance_only_matches_the_resolved_active_build() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        put_ninfer_build_for_test(&root, "2025.1", Backend::Cuda13);
+        put_ninfer_build_for_test(&root, "2025.2", Backend::Cuda13);
+        let (id, size, sha) = put_local_model_for_test(&root);
+        put_saved_engine_instance_for_test(
+            &root, "follow", id, "model.gguf", size, Some(&sha),
+            plinth_engines::instances::EngineRef::follow_active(plinth_engines::types::EngineId::Ninfer),
+        );
+        let adopted = saved_adopt_match_for_test(&root, id, size, &sha);
+        let lib = plinth_engines::Library::new(&root);
+        plinth_engines::active::write(&lib, plinth_engines::EngineId::Ninfer, "2025.2-cuda13", None, "test").unwrap();
+        assert!(adoption_allows_selected_build(&root, &adopted, Some("2025.2-cuda13")), "the resolved active build matches");
+        assert!(!adoption_allows_selected_build(&root, &adopted, Some("2025.1-cuda13")), "a non-active selection must skip adoption");
+        plinth_engines::active::write(&lib, plinth_engines::EngineId::Ninfer, "2025.1-cuda13", None, "test").unwrap();
+        assert!(adoption_allows_selected_build(&root, &adopted, Some("2025.1-cuda13")));
+        assert!(!adoption_allows_selected_build(&root, &adopted, Some("2025.2-cuda13")));
+    }
+
+    #[test]
+    fn a_saved_instance_with_a_missing_build_is_never_adopted_for_an_explicit_choice() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        put_ninfer_build_for_test(&root, "2025.2", Backend::Cuda13);
+        let (id, size, sha) = put_local_model_for_test(&root);
+        put_saved_engine_instance_for_test(
+            &root, "saved-gone", id, "model.gguf", size, Some(&sha),
+            plinth_engines::instances::EngineRef::new(plinth_engines::types::EngineId::Ninfer, "2024.9", Backend::Cuda13, None),
+        );
+        let adopted = saved_adopt_match_for_test(&root, id, size, &sha);
+        assert!(!adoption_allows_selected_build(&root, &adopted, Some("2024.9-cuda13")), "a missing pinned build must reach the ordinary plan's refusal");
+        assert!(!adoption_allows_selected_build(&root, &adopted, Some("2025.2-cuda13")), "another build must not adopt the missing one");
     }
 
     /// Studio adoption of a saved split GGUF instance uses the row's total shard bytes, which is
