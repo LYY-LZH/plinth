@@ -48,12 +48,28 @@ fn file_kind(role: plinth_core::native::PackRole) -> &'static str {
 }
 
 pub(super) fn import_file_kind(path: &Path) -> &'static str {
+    if is_ninfer_override_table(&path.to_string_lossy()) {
+        return "draft";
+    }
     file_kind(plinth_runtime::gguf_peek::file_role(path))
 }
 
+/// An optional NInfer n-gram table override (`<model>.ngram-<quant>.ninfer`) is a companion of
+/// the base `.ninfer` pack, never a model choice of its own. The Hub path refuses these
+/// explicitly; local library rows must classify them the same way so they never sort ahead of
+/// the runnable pack as the default model.
+fn is_ninfer_override_table(name: &str) -> bool {
+    let file = name.rsplit(['/', '\\']).next().unwrap_or(name).to_ascii_lowercase();
+    file.ends_with(".ninfer") && file.contains(".ngram-")
+}
+
 pub(super) fn is_weights(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    n.ends_with(".gguf") || n.ends_with(".safetensors") || n.ends_with(".strata") || n.ends_with(".basalt") || n.ends_with(".ninfer")
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".gguf")
+        || lower.ends_with(".safetensors")
+        || lower.ends_with(".strata")
+        || lower.ends_with(".basalt")
+        || lower.ends_with(".ninfer")
 }
 
 /// The engine that reads a native pack, from the pack's own extension: only Strata reads a `.strata` pack, and only Basalt a
@@ -148,7 +164,11 @@ pub fn list_with_warnings(root: &Path) -> (Vec<Value>, Vec<FolderCap>) {
                 // them, with every file and its role, so the picker can show each one. A folder that holds only
                 // companions keeps them listed, so the model is still visible and its plan can say what is missing.
                 let (main, companions): (Vec<_>, Vec<_>) = files.iter().filter(|f| is_weights(&f.path)).map(|f| {
-                    let (role, arch) = plinth_runtime::gguf_peek::file_role_with_arch(&f.absolute);
+                    let (role, arch) = if is_ninfer_override_table(&f.path) {
+                        (plinth_core::native::PackRole::Draft, None)
+                    } else {
+                        plinth_runtime::gguf_peek::file_role_with_arch(&f.absolute)
+                    };
                     // Only short architecture identifiers are useful as display hints in the library.
                     (f, file_kind(role), arch.filter(|a| a.len() <= 64))
                 }).partition(|(_, kind, _)| *kind == "model");
@@ -4696,12 +4716,18 @@ mod tests {
         let root = dir.path();
         let rev = root.join("models/local/NInfer-Demo/imported");
         write(&rev.join("demo-Q4_K_M.ninfer"), b"NINFER\0\0");
+        write(&rev.join("demo-Q4_K_M.ngram-q8.ninfer"), b"NINFER\0\0");
         let rows = list(root);
         let row = rows.iter().find(|r| r["repo"] == "local/NInfer-Demo").unwrap_or_else(|| panic!("NInfer model missing from desktop library listing: {rows:?}"));
-        let file = &row["files"][0];
+        let files = row["files"].as_array().unwrap();
+        assert_eq!(files.len(), 2, "the base pack and its n-gram table are both listed: {row:?}");
+        let file = &files[0];
         assert_eq!(file["name"], "demo-Q4_K_M.ninfer");
         assert_eq!(file["kind"], "model");
         assert_eq!(file["id"], "local/NInfer-Demo/imported/demo-Q4_K_M.ninfer");
+        assert_eq!(files[1]["name"], "demo-Q4_K_M.ngram-q8.ninfer");
+        assert_eq!(files[1]["kind"], "draft", "an optional n-gram override table is a companion, never a model: {row:?}");
+        assert_eq!(import_file_kind(&rev.join("demo-Q4_K_M.ngram-q8.ninfer")), "draft");
     }
 
     #[cfg(windows)]

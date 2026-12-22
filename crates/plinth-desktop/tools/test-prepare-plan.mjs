@@ -660,6 +660,30 @@ test('Prepare uses the existing builds list: active default, explicit non-active
   assert.equal(planCalls.at(-1).build, 'gone-cuda13', 'a missing explicit build is still sent as the choice');
 });
 
+test('redirecting a Hub selection to its local import preserves the explicit build', async () => {
+  reset('ninfer');
+  planDelay = 0;
+  S.engines = [
+    { id: 'ninfer', name: 'NInfer', installed: true, builds: [
+      { version: '120a', backend: 'cuda13', value: '120a-cuda13' },
+      { version: '86', backend: 'cuda13', value: '86-cuda13' },
+    ] },
+  ];
+  S.current = { ...S.current, build: '86-cuda13' };
+  planMode = (req) => req.repo === repo
+    ? { ...planFor(req), preferred_local: 'local/Matched' }
+    : planFor(req);
+  S.cards.set('local/Matched', { ...card, repo: 'local/Matched' });
+  await prepare.render();
+  await sleep(10);
+  assert.equal(S.current.repo, 'local/Matched', 'the plan redirects to the local import');
+  assert.equal(S.current.build, '86-cuda13', 'the explicit build survives the preferred_local redirect');
+  assert.deepEqual(planCalls.map((r) => [r.repo, r.build]), [
+    [repo, '86-cuda13'],
+    ['local/Matched', '86-cuda13'],
+  ], 'both the Hub plan and the redirected local plan use the selected build');
+});
+
 test('an engine import refreshes a cached missing-build Prepare plan', async () => {
   reset('ninfer');
   planDelay = 0;

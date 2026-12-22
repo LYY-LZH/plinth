@@ -204,6 +204,8 @@ jobs:
           })
           const desktopFilters = [
             'ninfer',
+            // Saved-instance build-selection regressions in real::prepare::tests
+            'saved_instance',
             // #453 shared-companion import recovery/conflict tests (cfg(windows))
             'desktop_replace_pending_recovery_refuses_before_library_adoption',
             'desktop_replace_retained_only_recovery_refuses_before_library_adoption',

@@ -433,7 +433,11 @@ export async function ensurePlan(force = false) {
     const pl = plan?.preferred_local;
     if (pl && cur.repo !== pl) {
       P.loading = false;
-      const saved = await setCurrent({ repo: pl, file: plan.file, engine: cur.engine });
+      // Keep an explicit build choice when redirecting to the local import: dropping it here
+      // would let the second plan fall back to the active build and adopt a differently pinned instance.
+      const redirected = { repo: pl, file: plan.file, engine: cur.engine };
+      if (cur.build) redirected.build = cur.build;
+      const saved = await setCurrent(redirected);
       // A refused save keeps the page on the selection it has; the plan that is already here stays the page's plan.
       if (!saved.ok) return P.plan;
       toast(t('prepare.youve_already_imported_this_exact'), 'link');

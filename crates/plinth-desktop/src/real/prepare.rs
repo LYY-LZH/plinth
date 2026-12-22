@@ -1082,13 +1082,21 @@ fn adopted_definition_build(root: &Path, adopted: &super::instance_adopt::AdoptM
 }
 
 /// An explicit Prepare build choice wins over instance adoption: a saved instance pinned to
-/// build A must not be adopted when build B of the same engine was selected. Falling through
-/// to the ordinary plan lets the selected build be honored (or its missing-build refusal be
-/// shown) without changing the saved instance.
+/// build A must not be adopted when build B of the same engine was selected. A follow-active
+/// instance is never adopted under an explicit choice either: its launch re-resolves
+/// `active.json`, so an update or rollback before startup could override the selected build.
+/// Falling through to the ordinary plan lets the selected build be honored (or its
+/// missing-build refusal be shown) without changing the saved instance.
 fn adoption_allows_selected_build(root: &Path, adopted: &super::instance_adopt::AdoptMatch, selected_build: Option<&str>) -> bool {
     let Some(text) = selected_build.map(str::trim).filter(|s| !s.is_empty()) else { return true; };
     let Some(engine) = qeng::engine_id(&adopted.engine) else { return false; };
     let Some(wanted) = plinth_engines::engine_build::parse_build_ref(engine, text) else { return false; };
+    let Some(engine_ref) = serde_json::from_value::<plinth_engines::instances::EngineRef>(adopted.config.get("engine").cloned().unwrap_or(Value::Null)).ok() else {
+        return false;
+    };
+    if engine_ref.follow_active {
+        return false;
+    }
     adopted_definition_build(root, adopted).as_ref() == Some(&wanted)
 }
 
@@ -2920,7 +2928,7 @@ mod tests {
     }
 
     #[test]
-    fn a_follow_active_saved_instance_only_matches_the_resolved_active_build() {
+    fn an_explicit_selection_bypasses_a_follow_active_saved_instance() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path().join("lib");
         put_ninfer_build_for_test(&root, "2025.1", Backend::Cuda13);
@@ -2933,10 +2941,13 @@ mod tests {
         let adopted = saved_adopt_match_for_test(&root, id, size, &sha);
         let lib = plinth_engines::Library::new(&root);
         plinth_engines::active::write(&lib, plinth_engines::EngineId::Ninfer, "2025.2-cuda13", None, "test").unwrap();
-        assert!(adoption_allows_selected_build(&root, &adopted, Some("2025.2-cuda13")), "the resolved active build matches");
-        assert!(!adoption_allows_selected_build(&root, &adopted, Some("2025.1-cuda13")), "a non-active selection must skip adoption");
+        assert!(adoption_allows_selected_build(&root, &adopted, None),
+            "without an explicit choice a follow-active instance is still adopted");
+        assert!(!adoption_allows_selected_build(&root, &adopted, Some("2025.2-cuda13")),
+            "an explicit choice bypasses follow-active adoption so a later active switch cannot override it");
+        assert!(!adoption_allows_selected_build(&root, &adopted, Some("2025.1-cuda13")));
         plinth_engines::active::write(&lib, plinth_engines::EngineId::Ninfer, "2025.1-cuda13", None, "test").unwrap();
-        assert!(adoption_allows_selected_build(&root, &adopted, Some("2025.1-cuda13")));
+        assert!(!adoption_allows_selected_build(&root, &adopted, Some("2025.1-cuda13")));
         assert!(!adoption_allows_selected_build(&root, &adopted, Some("2025.2-cuda13")));
     }
 
