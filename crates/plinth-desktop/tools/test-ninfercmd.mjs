@@ -77,6 +77,13 @@ test('KV ring environment matches the effective launch settings', () => {
     ['NINFER_TERNARY_PTQ1_FAST', '1'],
   ]);
   assert.deepEqual(ninferRingEnv({ ...CAPS, kvmem_ring: false }, true, 8192, 512), []);
+  // An unprobed build may have the ring even though the cache has not learned it; explicit manual ring settings pass.
+  assert.deepEqual(ninferRingEnv({ probed: false, kvmem_ring: false, host_pageable: false, host_backed_reuse: false, ternary_fast: false }, true, 8192, 512), [
+    ['NINFER_KV_WINDOW', '8192'],
+    ['NINFER_KV_RETRIEVE', '512'],
+    ['NINFER_KV_RING', '1'],
+  ]);
+  assert.deepEqual(ninferRingEnv({ probed: false, kvmem_ring: false }, false, 8192, null), []);
 });
 
 test('the copied command carries environment assignments in the advertised shell', () => {

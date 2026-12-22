@@ -181,7 +181,9 @@ pub fn catalog_with(engine: EngineId, strata_native: bool, facts: &Facts) -> Vec
 
 fn ninfer_specs(facts: &Facts) -> Vec<ParamSpec> {
     let nf = facts.ninfer.as_ref();
-    let ring_known = nf.is_some_and(|n| n.caps.kvmem_ring);
+    // Unknown capabilities keep the optional KV-ring controls available for a manual attempt;
+    // a probed build that lacks the switches still hides them.
+    let ring_known = nf.is_some_and(|n| n.caps.kvmem_ring || !n.caps.probed);
     let mut v = vec![
         with_options(spec("tuning.ninfer_vision", "bool", "basics", "params.ninfer_vision", "params.ninfer_vision_why", "none", json!(null), true, &["ninfer"], &["ninfer"], true), &[]),
         with_options(spec("tuning.ninfer_kv_dtype", "enum", "memory", "params.ninfer_kv_dtype", "params.ninfer_kv_dtype_why", "none", json!("k8v4"), true, &["ninfer"], &["ninfer"], false), &["bf16", "int8", "fp8", "rk8v4", "rk4v4", "rk4v4-e8", "rk2v4-e8", "nvfp4", "k8v4"]),
@@ -273,14 +275,19 @@ fn apply_ninfer_caps(v: &mut [ParamSpec], facts: &Facts) {
             _ => None,
         };
         if let Some(flag) = flag {
-            if !caps.has(flag) {
+            if !caps.probed {
+                // Unknown is not evidence of absence: keep manual controls editable and let the
+                // UI explain that this build's options have not been read yet.
+                p.why_not = "build_capabilities_unknown";
+            } else if !caps.has(flag) {
+                // A build that answered --help explicitly lacks this flag: keep the confirmed refusal.
                 p.supported = false;
-                // A build that answered --help explicitly lacks this flag. An unprobed build only
-                // falls back to the baseline flags, so a missing newer flag is missing evidence,
-                // not proof that the option does not exist.
-                p.why_not = if caps.probed { "engine_has_no_option" } else { "build_capabilities_unknown" };
+                p.why_not = "engine_has_no_option";
                 p.default = Value::Null;
             }
+        }
+        if !caps.probed && matches!(p.key, "tuning.ninfer_kv_ring" | "tuning.ninfer_kv_ring_window" | "tuning.ninfer_kv_ring_retrieve") {
+            p.why_not = "build_capabilities_unknown";
         }
     }
     if !caps.kv_dtypes.is_empty() {
@@ -346,17 +353,28 @@ pub fn supported_fields(engine: EngineId, strata_native: bool) -> Vec<String> {
 /// What the catalog can say about `engine` for `model`: the facts the shared judge reads and
 /// the selected build's cached capabilities. Catalog reads never run an executable; a cache
 /// miss is "unknown", never a successful probe of whichever build happened to sort first.
+/// Facts for an explicit catalog build that could not be resolved to any installed build (malformed,
+/// version-only after removal, or missing backend): capabilities stay unknown, never the active default.
+pub fn facts_for_unresolved(engine: EngineId, model: Option<&crate::types::ModelFiles>) -> Facts {
+    match (engine, model) {
+        (EngineId::Ninfer, m) => {
+            let (has_vision, has_mtp) = m.map(crate::ninfer::model_components).unwrap_or((false, false));
+            Facts {
+                ninfer: Some(kvsupport::NinferFacts { caps: crate::ninfer::Capabilities::default(), has_vision, has_mtp }),
+                ..Default::default()
+            }
+        }
+        _ => Facts::default(),
+    }
+}
+
 pub fn facts_for(engine: EngineId, lib: &crate::library::Library, model: Option<&crate::types::ModelFiles>, build: Option<&crate::types::BuildRef>) -> Facts {
     match (engine, model) {
         (EngineId::Basalt, Some(m)) => crate::basalt::kv_facts_of(lib, m),
         (EngineId::Ninfer, m) => {
-            let installed = crate::engine_build::installed_builds(lib, EngineId::Ninfer);
-            // An explicit build choice must not silently fall back to whichever build is active:
-            // a miss is unknown capabilities, while omitting the build uses the active installed one.
-            let selected = match build {
-                Some(wanted) => installed.into_iter().find(|b| b.build.version == wanted.version && b.build.backend == wanted.backend),
-                None => installed.into_iter().next(),
-            };
+            // Explicit choices and active.json are followed exactly; a miss is unknown capabilities,
+            // never a silent fallback to another installed build.
+            let selected = crate::engine_build::selected_build(lib, EngineId::Ninfer, build);
             let caps = selected.map(|b| crate::ninfer::discover_for_build(&b, false)).unwrap_or_default();
             let (has_vision, has_mtp) = m.map(crate::ninfer::model_components).unwrap_or((false, false));
             Facts { ninfer: Some(kvsupport::NinferFacts { caps, has_vision, has_mtp }), ..Default::default() }
@@ -651,17 +669,41 @@ mod tests {
         assert!(!absent.supported);
         assert_eq!(absent.why_not, "engine_has_no_option");
 
+        // The same non-active explicit selection survives preparation, not only the catalog facts.
+        let model_path = dir.path().join("demo.ninfer");
+        std::fs::write(&model_path, b"fixture").unwrap();
+        let model = crate::types::ModelFiles {
+            name: "demo".into(), shards: vec![model_path], total_bytes: 7, facts: Default::default(), companions: vec![],
+        };
+        let explicit_plan = adapter.plan(&model, &crate::types::LaunchOptions { build: Some(first.build.clone()), ..Default::default() }).unwrap();
+        assert_eq!(explicit_plan.build.build, first.build, "preparation keeps the explicit non-active build");
+        assert_eq!(adapter.prepare(&explicit_plan, &sink).unwrap().build.build, first.build);
+        let active_plan = adapter.plan(&model, &crate::types::LaunchOptions::default()).unwrap();
+        assert_eq!(active_plan.build.build, second.build, "without a pin preparation follows the active build");
+
         let facts = facts_for(EngineId::Ninfer, lib, None, Some(&missing.build));
         assert!(!facts.ninfer.as_ref().unwrap().caps.probed, "a miss must stay unknown");
         let unknown = catalog_with(EngineId::Ninfer, false, &facts);
-        // Baseline parameters stay available for manual use while the build has no probe evidence.
+        // Unknown capabilities keep controls editable and say the evidence is missing, for baseline
+        // and newer options alike; the preview passes explicit values rather than dropping them.
         assert!(of(&unknown, "context").supported, "a catalog cache miss must not disable manual parameters");
-        assert_eq!(of(&unknown, "context").why_not, "");
+        assert_eq!(of(&unknown, "context").why_not, "build_capabilities_unknown");
         assert!(of(&unknown, "tuning.ninfer_vision").supported);
-        assert_eq!(of(&unknown, "tuning.ninfer_vision").why_not, "");
-        // A newer option absent from the baseline reports missing evidence, not a definite refusal.
+        assert_eq!(of(&unknown, "tuning.ninfer_vision").why_not, "build_capabilities_unknown");
         let newer = of(&unknown, "tuning.ninfer_disk_kv_path");
-        assert!(!newer.supported);
+        assert!(newer.supported, "a newer option must stay editable while capabilities are unknown");
         assert_eq!(newer.why_not, "build_capabilities_unknown");
+        assert!(!of(&unknown, "tuning.ninfer_disk_kv_path").why_not.is_empty());
+        let ring = of(&unknown, "tuning.ninfer_kv_ring");
+        assert!(ring.supported, "KV ring stays available for a manual attempt on an unprobed build");
+        assert_eq!(ring.why_not, "build_capabilities_unknown");
+        let unresolved = facts_for_unresolved(EngineId::Ninfer, None);
+        assert!(!unresolved.ninfer.as_ref().unwrap().caps.probed, "an unresolved explicit selection stays unknown");
+        let unresolved_catalog = catalog_with(EngineId::Ninfer, false, &unresolved);
+        assert!(of(&unresolved_catalog, "tuning.ninfer_disk_kv_path").supported);
+        assert_eq!(of(&unresolved_catalog, "tuning.ninfer_disk_kv_path").why_not, "build_capabilities_unknown");
+        crate::active::write(lib, EngineId::Ninfer, "missing-active-dir", None, "test").unwrap();
+        let broken = facts_for(EngineId::Ninfer, lib, None, None);
+        assert!(!broken.ninfer.as_ref().unwrap().caps.probed, "a missing active pointer must not silently fall back to the first build");
     }
 }

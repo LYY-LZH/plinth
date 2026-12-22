@@ -378,6 +378,69 @@ pub fn installed_builds(lib: &Library, engine: EngineId) -> Vec<InstalledBuild> 
     order_installed_builds(lib, engine, v)
 }
 
+/// Parse an explicit build selection (`<version>-<backend>`, `<version>:<backend>`, `<version>/<backend>`).
+/// This only names the identity; whether that build is installed is decided by [`selected_build`].
+pub fn parse_build_ref(engine: EngineId, text: &str) -> Option<BuildRef> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let parse_backend = |b: &str| serde_json::from_value::<Backend>(serde_json::Value::String(b.to_string())).ok();
+    let (version, backend) = if let Some(pair) = text.split_once(':').or_else(|| text.split_once('/')) {
+        pair
+    } else {
+        text.rsplit_once('-')?
+    };
+    let backend = parse_backend(backend)?;
+    if version.trim().is_empty() {
+        return None;
+    }
+    Some(BuildRef { engine, version: version.to_string(), backend })
+}
+
+/// The build selected for `engine`. An explicit choice is matched exactly and a miss stays `None`
+/// (never another build). Without one, `active.json` is followed exactly: a pointer naming a missing
+/// build, or an unreadable pointer file, stays `None`; only a library with no active pointer keeps
+/// the old first-installed default. Catalog, fit, prepare and load all use this one rule.
+pub fn selected_build(lib: &Library, engine: EngineId, explicit: Option<&BuildRef>) -> Option<InstalledBuild> {
+    let installed = installed_builds(lib, engine);
+    if let Some(wanted) = explicit {
+        return installed.into_iter().find(|b| &b.build == wanted);
+    }
+    let pointer_path = lib.engines_dir(engine).join("active.json");
+    match crate::active::read(lib, engine) {
+        Some(pointer) => installed.into_iter().find(|b| crate::active::dir_name(b) == pointer.active),
+        None if pointer_path.exists() => None,
+        None => installed.into_iter().next(),
+    }
+}
+
+/// What a load or fit without an explicit build should use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DefaultBuildChoice {
+    /// Pin this installed build: the active pointer, or a non-llama engine's first-installed default.
+    Pinned(BuildRef),
+    /// Leave the build to the adapter (llama.cpp's hardware-aware compatible-build choice), or no build is installed.
+    Unpinned,
+    /// `active.json` exists but does not resolve to an installed build.
+    MissingActive,
+}
+
+/// The default build choice shared by management `load` and `/models/fit` when the request names no build.
+/// For llama.cpp a library without an `active.json` must keep the adapter's hardware-aware selection rather
+/// than pin the first build in backend-rank order; an active pointer and explicit choices still pin exactly.
+pub fn default_build_choice(lib: &Library, engine: EngineId) -> DefaultBuildChoice {
+    let pointer_exists = lib.engines_dir(engine).join("active.json").exists();
+    if engine == EngineId::LlamaCpp && !pointer_exists {
+        return DefaultBuildChoice::Unpinned;
+    }
+    match selected_build(lib, engine, None) {
+        Some(build) => DefaultBuildChoice::Pinned(build.build),
+        None if pointer_exists => DefaultBuildChoice::MissingActive,
+        None => DefaultBuildChoice::Unpinned,
+    }
+}
+
 /// [`installed_builds`] for a launch or build selection. Damage to an unselected build does not block a healthy explicit
 /// choice or the healthy active default. Selecting the damaged build itself (explicitly or as the active default) reports
 /// its recovery error; if every candidate is damaged, the first such error is reported instead of a misleading `NoBuild`.
@@ -775,6 +838,15 @@ mod tests {
     use super::*;
     use crate::adapter::NoProgress;
 
+    #[test]
+    fn build_text_parser_accepts_supported_separators_and_known_backends() {
+        assert_eq!(parse_build_ref(EngineId::Ninfer, "120a-cuda13").unwrap().version, "120a");
+        assert_eq!(parse_build_ref(EngineId::Ninfer, "120a-fast:cuda13").unwrap().version, "120a-fast");
+        assert_eq!(parse_build_ref(EngineId::Ninfer, "86/cuda13").unwrap().backend, Backend::Cuda13);
+        assert!(parse_build_ref(EngineId::Ninfer, "120a").is_none());
+        assert!(parse_build_ref(EngineId::Ninfer, "120a-unknown").is_none());
+    }
+
     fn meta() -> BuildMeta {
         BuildMeta {
             build: BuildRef { engine: EngineId::Basalt, version: "v1".into(), backend: Backend::Cuda13 },
@@ -866,6 +938,33 @@ mod tests {
         assert_eq!(listed, crate::llama_cpp::builds::installed(&lib));
         // the other engines keep reading their own records and nothing else
         assert!(installed_builds(&lib, EngineId::Basalt).is_empty());
+    }
+
+    #[test]
+    fn default_load_keeps_llama_cpp_hardware_choice_and_explicit_or_active_pins() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let cuda = crate::llama_cpp::builds::test_build(&lib, "b200", Backend::Cuda13, &[]);
+        let vulkan = crate::llama_cpp::builds::test_build(&lib, "b100", Backend::Vulkan, &[]);
+        // The installed list ranks CUDA first even on a non-NVIDIA PC; that order must not become a default pin.
+        assert_eq!(installed_builds(&lib, EngineId::LlamaCpp).first().map(|b| &b.build), Some(&cuda.build));
+        assert_eq!(default_build_choice(&lib, EngineId::LlamaCpp), DefaultBuildChoice::Unpinned);
+        // An explicit request still resolves exactly the requested installed build.
+        assert_eq!(selected_build(&lib, EngineId::LlamaCpp, Some(&vulkan.build)).map(|b| b.build), Some(vulkan.build.clone()));
+        // An explicit active pointer still pins that build.
+        crate::active::write(&lib, EngineId::LlamaCpp, &vulkan.build.dir_name(), None, "default load test").unwrap();
+        assert_eq!(default_build_choice(&lib, EngineId::LlamaCpp), DefaultBuildChoice::Pinned(vulkan.build.clone()));
+        // A pointer whose build is gone stays an explicit missing selection, never another install.
+        std::fs::remove_dir_all(&vulkan.root).unwrap();
+        assert_eq!(default_build_choice(&lib, EngineId::LlamaCpp), DefaultBuildChoice::MissingActive);
+        // Non-llama engines keep their active-or-first-installed default.
+        let mut ninfer = meta();
+        ninfer.build = BuildRef { engine: EngineId::Ninfer, version: "120a".into(), backend: Backend::Cuda13 };
+        let dir = lib.build_dir(EngineId::Ninfer, &ninfer.build.dir_name());
+        std::fs::create_dir_all(dir.join("src/bin")).unwrap();
+        std::fs::write(dir.join("src/bin/basalt.exe"), b"exe").unwrap();
+        write_engine_json(&dir, &ninfer, InstallMode::Downloaded, true).unwrap();
+        assert_eq!(default_build_choice(&lib, EngineId::Ninfer), DefaultBuildChoice::Pinned(ninfer.build.clone()));
     }
 
     #[test]

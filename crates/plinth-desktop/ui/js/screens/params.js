@@ -24,13 +24,15 @@ let pendingUpdate = false;
 // field out, so a file that sets nothing starts exactly what Plinth would choose for this PC and engine.
 const T = {
   id: '', repo: '', file: '', entry: null, engine: 'llama_cpp', preset: 'balanced', alias: '', embedding: false,
-  vals: null, saved: '', probe: null, catalog: [], ninferCaps: null, loadedFor: '', file_: null, fingerprint: null, conflict: null, revision: null,
+  vals: null, saved: '', probe: null, catalog: [], ninferCaps: null, selectedBuild: '', selectedBuildEngine: '', loadedFor: '', file_: null, fingerprint: null, conflict: null, revision: null,
   keep: {}, touched: new Set(), busy: false, err: '', extraErr: '', q: '', path: '', fileOpen: false, advOpen: false,
 };
 
 // A `.strata` pack is the Strata *native* route, which reads fewer options than the GGUF route: its catalog and its
 // accepted tuning fields are the native ones (`GET /params/catalog?native=true`).
 const nativeStrata = () => T.engine === 'strata' && /\.strata$/i.test(T.file || '');
+// The copied NInfer command is disabled on Windows (where copies use PowerShell), while the preview stays readable.
+const copyCommandDisabled = () => T.engine === 'ninfer' && onWindows();
 const PACK_ENGINE = { strata: 'strata', basalt: 'basalt', ninfer: 'ninfer' };
 const packEngineOf = (file) => PACK_ENGINE[/\.(strata|basalt|ninfer)$/i.exec(String(file || ''))?.[1]?.toLowerCase()] || '';
 const onWindows = () => /windows/i.test(String(S.hw?.os || (typeof navigator !== 'undefined' ? navigator.platform : '') || ''));
@@ -39,7 +41,8 @@ const tuningSupport = () => TUNING_OF[!nativeStrata() || T.engine !== 'strata' ?
 // The saved launch file and the engine chosen for this exact model row can disagree (the selection moved on while the
 // file stayed). The page asks which one the person wants instead of silently drawing the old engine's parameters.
 let engineConflict = null;
-// The selection identity this page last loaded from S.current (currentId's exact-row rule), so a changed selection reloads once.
+// The selection cache identity this page last loaded from S.current (currentId's exact-row rule), so a changed
+// selection reloads once. It is `<actual engine>|<build tokens>`, never itself an engine ID.
 let loadedSelection = '';
 // Values deliberately not copied into a new engine's draft after the person chose to switch; shown, never dropped silently.
 let engineSwitchNote = null;
@@ -168,12 +171,12 @@ const catOk = (key) => {
 };
 const catWhy = (key) => {
   const p = specOf(key);
-  if (!p || p.supported) return '';
+  if (!p) return '';
+  if (p.why_not === 'build_capabilities_unknown') return t('params.why_capabilities_unknown');
+  if (p.supported) return '';
   const why = p.why_not === 'format_only'
     ? 'params.why_format_only'
-    : p.why_not === 'build_capabilities_unknown'
-      ? 'params.why_capabilities_unknown'
-      : 'params.why_no_option';
+    : 'params.why_no_option';
   return t(why);
 };
 const specWhy = (key, fallback) => {
@@ -482,11 +485,13 @@ async function load() {
   T.vals.alias = T.file_?.alias || '';
   T.vals.embedding = !!T.file_?.embedding;
   T.saved = snapshot();
+  T.selectedBuild = '';
+  T.selectedBuildEngine = '';
   await loadCatalog();
   if (request !== T.reading || model !== T.id || generation !== stateGeneration) return;
   const savedEngine = T.file_ ? (packEngine || fileEngine || '') : '';
   const selectedEngine = selectedEngineFor(T.id);
-  loadedSelection = selectedEngine;
+  loadedSelection = selectionToken(selectedEngine);
   engineSwitchNote = null;
   engineConflict = savedEngine && selectedEngine && savedEngine !== selectedEngine ? { saved: savedEngine, selected: selectedEngine } : null;
   if (engineConflict) {
@@ -503,27 +508,47 @@ async function load() {
   if (request === T.reading) T.reading = null;
 }
 
+const previewBuildToken = () => `${buildQueryValue(S.current?.build)}|${buildQueryValue(S.instance?.build)}`;
+const selectionToken = (engine) => `${engine}|${previewBuildToken()}`;
+const previewBuild = () => (T.selectedBuildEngine === T.engine ? T.selectedBuild : '');
+
+/** The selection's build only when that selection is for the engine and model being edited/started.
+ *  A build chosen for another engine is never forwarded; a same-engine missing build stays named. */
+function currentSelectionBuild() {
+  const cur = S.current;
+  if (!cur || cur.engine !== T.engine) return '';
+  if (cur.repo !== T.repo || (cur.file && cur.file !== T.file)) return '';
+  return buildQueryValue(cur.build);
+}
+
+async function selectedBuildQuery() {
+  // Pass the explicit build selected for this launch through to catalog and fit so both describe the
+  // same build. A running instance owns the live preview; otherwise the Prepare selection for this
+  // same engine/model (or active) applies, and an explicit missing build stays named so the backend
+  // reports unknown/no build.
+  const inst = instOf();
+  if (inst?.state === 'running' && inst.repo === T.repo && inst.file === T.file) {
+    const running = H.running?.engine === T.engine ? H.running : (await ask('GET', '/running').catch(() => null))?.running;
+    if (running?.engine === T.engine) return buildQueryValue(running.build);
+  }
+  return currentSelectionBuild();
+}
+
 async function loadCatalog() {
   T.catalog = [];
   T.ninferCaps = null;
   T.owned = [];
-  const model = T.id, generation = stateGeneration;
+  T.selectedBuild = '';
+  T.selectedBuildEngine = '';
+  const model = T.id, generation = stateGeneration, engine = T.engine;
   try {
-    // Pass the explicit build selected for this launch through to the catalog so its cached
-    // capabilities decide the controls. A running (or pinned) instance may use another build
-    // than the active one; when nothing is pinned the backend uses the active build.
-    const inst = instOf();
-    let build = '';
-    if (inst?.state === 'running' && inst.repo === T.repo && inst.file === T.file) {
-      const running = H.running?.engine === T.engine ? H.running : (await ask('GET', '/running').catch(() => null))?.running;
-      if (running?.engine === T.engine) build = buildQueryValue(running.build);
-    }
-    if (!build && S.current?.repo === T.repo && (!S.current?.file || S.current.file === T.file)) {
-      build = buildQueryValue(S.current.build);
-    }
+    const build = await selectedBuildQuery();
+    if (model !== T.id || generation !== stateGeneration || engine !== T.engine) return;
+    T.selectedBuild = build;
+    T.selectedBuildEngine = engine;
     const q = `engine=${encodeURIComponent(T.engine)}&native=${nativeStrata() ? 'true' : 'false'}&model=${encodeURIComponent(T.id)}${build ? `&build=${encodeURIComponent(build)}` : ''}`;
     const r = await ask('GET', '/params/catalog', null, q);
-    if (model !== T.id || generation !== stateGeneration) return;
+    if (model !== T.id || generation !== stateGeneration || engine !== T.engine) return;
     T.owned = r?.owned_flags || [];
     T.catalog = r?.params || [];
     T.ninferCaps = T.engine === 'ninfer' ? (r?.ninfer_caps || null) : null;
@@ -539,7 +564,7 @@ function applyLoaded(r) {
   T.conflict = null;
   engineConflict = null;
   engineSwitchNote = null;
-  loadedSelection = selectedEngineFor(T.id);
+  loadedSelection = selectionToken(selectedEngineFor(T.id));
   if (r?.file) {
     T.preset = r.file.preset || T.preset;
     T.vals = fromFile(r.file);
@@ -688,8 +713,12 @@ function param(key, label, why, control, term, forId, extra = '') {
   const p = specOf(key);
   const unsupported = !!p && !p.supported;
   // A control the engine has no option for says that and nothing else: the long description of an option that does not
-  // exist is noise on a first screen full of real ones.
-  const whyText = unsupported ? catWhy(key) : why || specWhy(key, '');
+  // exist is noise on a first screen full of real ones. When evidence is merely unread, keep the control editable and
+  // append the distinct unknown-capabilities explanation instead of treating it as absent or disabled.
+  const unknown = !!p && p.supported && p.why_not === 'build_capabilities_unknown';
+  const whyText = unsupported ? catWhy(key)
+    : unknown ? [why || specWhy(key, ''), catWhy(key)].filter(Boolean).join(' · ')
+    : why || specWhy(key, '');
   const unit = unitOf(key);
   // What the backend has to say beside this control (the conversation cache precision has it): each reason as an i18n key,
   // so both interface languages say the same thing, with the backend's own English sentence as the fallback.
@@ -888,9 +917,10 @@ function ninferPreview(v, name, extra, quote) {
   const parallel = Math.max(1, num(v.parallel, 1));
   const caps = T.ninferCaps;
   const ringKnown = caps ? caps.kvmem_ring === true : catOk('tuning.ninfer_kv_ring');
+  const ringUnknown = !!caps && caps.probed === false;
   const ringExplicit = v.ninfer_kv_ring === 'on' || String(v.ninfer_kv_ring_window ?? '').trim() !== '' || String(v.ninfer_kv_ring_retrieve ?? '').trim() !== '';
   const ringAuto = ringKnown && numericKv != null && numericKv < ctx && parallel === 1;
-  const ringActive = ringKnown && v.ninfer_kv_ring !== 'off' && (ringExplicit || ringAuto);
+  const ringActive = (ringKnown || (ringUnknown && ringExplicit)) && v.ninfer_kv_ring !== 'off' && (ringExplicit || ringAuto);
   const a = ['ninfer-serve.exe', quote(name), '--host', '127.0.0.1', '--port', 1221, '--model-id', quote(v.alias || name.replace(/\.ninfer$/i, '')), '--max-context', ctx];
   const binding = ninferDeviceBinding(v.devices, S.hw?.gpus || [], caps);
   a.push(...binding.args);
@@ -1198,7 +1228,8 @@ export async function render() {
     return;
   }
   const selectedNow = selectedEngineFor(id);
-  if (T.id !== id || T.loadedFor !== id || loadedSelection !== selectedNow) { T.id = id; await load(); }
+  const selectionNow = selectionToken(selectedNow);
+  if (T.id !== id || T.loadedFor !== id || loadedSelection !== selectionNow) { T.id = id; await load(); }
   if (T.reading || T.id !== id) return;
   if (engineConflict) {
     const k = engineConflict;
@@ -1225,7 +1256,8 @@ export async function render() {
   const busy = otherLive();
   const port = Number(inst?.port) || 0;
   const busyPort = Number(busy?.port) || 0;
-  const rep = fitNow(T.id, { engine: T.engine, context: v.ctx, tuning: tuningOf(v), extra_args: [...(v.extra_args || [])] });
+  const fitBuild = previewBuild();
+  const rep = fitNow(T.id, { engine: T.engine, context: v.ctx, tuning: tuningOf(v), extra_args: [...(v.extra_args || [])], ...(fitBuild ? { build: fitBuild } : {}) });
   const fv = fitText(rep), exr = extraRows(rep);
   const rc = rawBlocking(), conflicted = !!(T.problem || T.conflict), blocked = conflicted || rc.length > 0 || !!engineSwitchPending;
   const exists = !!T.file_ && !T.problem;
@@ -1326,10 +1358,10 @@ export async function render() {
         <p class="t-meta">${t('params.file_note')}</p>
       </section>
       <section class="card" aria-labelledby="h-cmd">
-        <header><h2 class="t-card" id="h-cmd">${t('tuning.launch_command')}</h2><button class="btn btn-pebble sm" data-action="params-copy">${ico('copy', true)}<span>${t('common.copy')}</span></button></header>
+        <header><h2 class="t-card" id="h-cmd">${t('tuning.launch_command')}</h2>${copyCommandDisabled() ? '' : `<button class="btn btn-pebble sm" data-action="params-copy">${ico('copy', true)}<span>${t('common.copy')}</span></button>`}</header>
         <pre class="code" tabindex="0" aria-label="${ta('tuning.launch_command')}">${esc(argv())}</pre>
         <p class="t-meta pin-end">${t('params.command_note')}</p>
-        ${T.engine === 'ninfer' && onWindows() ? `<p class="t-meta" id="params-cmd-shell">${t('params.ninfer_command_shell')}</p>` : ''}
+        ${copyCommandDisabled() ? `<p class="t-meta" id="params-cmd-shell">${t('params.ninfer_command_shell')}</p>` : ''}
         ${T.engine === 'polystrata' ? `<p class="t-meta" id="params-cards-note">${t('params.polystrata_cards_note')}</p>` : ''}
         ${visionConfig()}
         ${fv ? `<p class="t-meta" id="est-engine">${ico(fv.confirmed ? 'success' : 'warning', true)}${th('tuning.engines_own_verdict', { text: fv.text })}${fv.estimated ? t('common.estimate') : ''}</p>${rawDetails('est-raw', fv.raw)}` : ''}
@@ -1520,8 +1552,8 @@ export const actions = {
     commitNumbers(); stopRefresh();
     const model = T.id, oldFile = T.file_, generation = stateGeneration;
     const pending = engineSwitchPending = { model, generation };
-    const selected = loadedSelection;
-    engineConflict = selected && selected !== n.from ? { saved: n.from, selected } : null;
+    const selectedEngine = selectedEngineFor(T.id);
+    engineConflict = selectedEngine && selectedEngine !== n.from ? { saved: n.from, selected: selectedEngine } : null;
     engineSwitchNote = null;
     T.engine = n.from;
     T.vals = fromFile(T.file_);
@@ -1535,7 +1567,7 @@ export const actions = {
       return;
     }
     engineSwitchPending = null;
-    engineConflict = selected && selected !== n.from ? { saved: n.from, selected } : null;
+    engineConflict = selectedEngine && selectedEngine !== n.from ? { saved: n.from, selected: selectedEngine } : null;
     await render();
   },
   async 'params-save'(b) {
@@ -1556,7 +1588,8 @@ export const actions = {
     const busy = otherLive();
     if (busy) { T.err = t('params.start_over_other', { model: otherName(busy), port: Number(busy.port) || 0 }); bad(b); return render(); }
     if (!(await save())) { bad(b); return render(); }
-    try { await api.start(T.repo, T.file, T.engine, null, null, rowFor(T.id)?.revision, T.id); go('workspace'); } catch (e) { T.err = e.message; bad(b, e.message); render(); }
+    const selectedBuild = previewBuild() || currentSelectionBuild() || null;
+    try { await api.start(T.repo, T.file, T.engine, null, null, rowFor(T.id)?.revision, T.id, selectedBuild); go('workspace'); } catch (e) { T.err = e.message; bad(b, e.message); render(); }
   },
   async 'params-save-profile'(b) {
     commitNumbers(); stopRefresh();
@@ -1611,7 +1644,7 @@ export const actions = {
       return;
     }
     engineSwitchPending = null;
-    loadedSelection = selected;
+    loadedSelection = selectionToken(selected);
     engineConflict = nextConflict;
     await render();
   },
@@ -1682,7 +1715,7 @@ export const actions = {
   },
   'params-raw-drop'(b) { commitNumbers(); stopRefresh(); dropRaw(b.dataset.k); T.err = ''; showExtraErr(''); render(); },
   'params-raw-use'(b) { commitNumbers(); stopRefresh(); useRaw(b.dataset.k); T.err = ''; showExtraErr(''); render(); },
-  'params-copy'(b) { if (commitNumbers().changed) refresh(); copyButton(b, argv()); },
+  'params-copy'(b) { if (copyCommandDisabled()) return; if (commitNumbers().changed) refresh(); copyButton(b, argv()); },
 };
 
 /* ---------- input and change ---------- */

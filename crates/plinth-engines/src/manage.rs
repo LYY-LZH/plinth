@@ -24,7 +24,7 @@ use crate::host::EngineHost;
 use crate::inputs::ResolvedInputs;
 use crate::library::Library;
 use crate::supervisor::StartOptions;
-use crate::types::{EngineId, LaunchOptions, PresetId};
+use crate::types::{BuildRef, EngineId, LaunchOptions, PresetId};
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -118,6 +118,10 @@ pub struct LoadRequest {
     pub context: Option<u32>,
     /// The name clients use in the `model` field.
     pub alias: Option<String>,
+    /// An explicit installed build to prepare and load instead of the engine's active/default one.
+    /// A missing or uninstalled selection is refused by the adapter rather than replaced by another build.
+    #[serde(default)]
+    pub build: Option<BuildRef>,
     /// A saved launch profile of the model (see [`crate::modelmeta`]). Without one, the model's default profile
     /// is used if it has one. `engine`, `preset`, `context` and `alias` above override what the profile says.
     #[serde(default)]
@@ -993,6 +997,26 @@ impl Management for HostManager {
             }
             if let Some(id) = EngineId::for_native_pack(&launch.model_path).filter(|id| *id != launch.engine) {
                 return Err(ManageError::new(400, Code::InvalidEngine, format!("This native pack requires {}.", id.label())));
+            }
+            if let Some(build) = &req.build {
+                if build.engine != launch.engine {
+                    return Err(ManageError::new(400, Code::InvalidRequest, format!("build engine {} does not match {}", build.engine.as_str(), launch.engine.as_str())));
+                }
+                if build.version.trim().is_empty() {
+                    return Err(ManageError::new(400, Code::InvalidRequest, "build version must not be empty"));
+                }
+                if crate::engine_build::selected_build(&me.library, launch.engine, Some(build)).is_none() {
+                    return Err(ManageError::new(400, Code::NoBuild, format!("the selected {} build {} is not installed", launch.engine.label(), build.dir_name())).with("engine", launch.engine.as_str()));
+                }
+                launch.options.build = Some(build.clone());
+            } else {
+                match crate::engine_build::default_build_choice(&me.library, launch.engine) {
+                    crate::engine_build::DefaultBuildChoice::Pinned(build) => launch.options.build = Some(build),
+                    crate::engine_build::DefaultBuildChoice::MissingActive => {
+                        return Err(ManageError::new(400, Code::NoBuild, format!("the active {} build named by active.json is not installed", launch.engine.label())).with("engine", launch.engine.as_str()));
+                    }
+                    crate::engine_build::DefaultBuildChoice::Unpinned => {}
+                }
             }
             if let Some(p) = req.preset.as_deref() {
                 launch.preset = p.parse().map_err(|e: String| ManageError::new(400, Code::InvalidPreset, e))?;

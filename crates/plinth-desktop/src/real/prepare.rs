@@ -626,7 +626,15 @@ async fn plan_exact_llama_cpp(
     Ok(pj)
 }
 
-pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Value, String> {
+pub async fn plan(app: &Arc<App>, h: &AppHandle, req: PlanReq) -> Result<Value, String> {
+    plan_inner(app, h, req, None).await
+}
+
+pub async fn plan_with_build(app: &Arc<App>, h: &AppHandle, req: PlanReq, build: Option<String>) -> Result<Value, String> {
+    plan_inner(app, h, req, build.as_deref()).await
+}
+
+async fn plan_inner(app: &Arc<App>, h: &AppHandle, mut req: PlanReq, selected_build: Option<&str>) -> Result<Value, String> {
     if let Some(e) = req.engine.as_deref().filter(|e| !e.is_empty() && *e != "llama_cpp" && qeng::engine_id(e).filter(|i| qeng::Q4.contains(i)).is_none()) {
         return Err(err(Code::PlanUnknownEngine, &[("engine", json!(e))]));
     }
@@ -665,7 +673,7 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
                 None => find_model_path(&root, &req.repo, file),
             };
             if existing.is_some() {
-                return plan_q4(app, h, &req, id, &hw, &root, file.to_string(), id.label().into(), Value::Null).await;
+                return plan_q4_with_build(app, h, &req, id, &hw, &root, file.to_string(), id.label().into(), Value::Null, selected_build).await;
             }
         }
     }
@@ -777,7 +785,7 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
             let candidate = rep.native_packs.iter().find(|p| p.file.path == file).ok_or_else(|| err(Code::FileNotFound, &[("file", json!(file))]))?;
             let pack = native_hub::candidate(&rep, &candidate.file).map_err(|c| errors::coded_string(&c))?;
             native_hub::support(app, &root, &facts, file, id).map_err(|c| errors::coded_string(&c))?;
-            return plan_native_hub(app, &root, &hw, &facts, &rep, file, pack).await;
+            return plan_native_hub(app, &root, &hw, &facts, &rep, file, pack, selected_build).await;
         }
         // Preserve the ordinary library key for automatic HF selections. Pin the
         // network reads separately so a moving branch cannot change a shard mid-run.
@@ -803,7 +811,7 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
             tokio::task::spawn_blocking(move || super::library::matching_import(&root, &files)).await.map_err(|e| e.to_string())?
         };
         if let Some(local) = imported {
-            let mut j = Box::pin(plan(app, h, PlanReq { repo: local.clone(), file: None, engine: req.engine.clone(), library_root: req.library_root.clone(), revision: None, smart_source_commit: None, source: None, library_id: None, download_projector: false })).await?;
+            let mut j = Box::pin(plan_inner(app, h, PlanReq { repo: local.clone(), file: None, engine: req.engine.clone(), library_root: req.library_root.clone(), revision: None, smart_source_commit: None, source: None, library_id: None, download_projector: false }, selected_build)).await?;
             j["preferred_local"] = json!(local);
             j["hub_repo"] = json!(req.repo);
             return Ok(j);
@@ -870,7 +878,7 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
         if req.revision.is_some() { None } else { card["engine_default"].as_str().map(str::to_string) }
     }).unwrap_or_else(|| "llama_cpp".to_string());
     if let Some(id) = qeng::engine_id(&engine).filter(|i| qeng::Q4.contains(i)) {
-        let mut pj = plan_q4(app, h, &req, id, &hw, &root, name, quant, verdict).await?;
+        let mut pj = plan_q4_with_build(app, h, &req, id, &hw, &root, name, quant, verdict, selected_build).await?;
         // the same order the card and the Studio list, so the engine choice shows why it is first and which one is the fallback
         pj["engine_order"] = card["engine_order"].clone();
         pj["engine_default"] = card["engine_default"].clone();
@@ -1047,7 +1055,18 @@ fn check_pack_engine(req: &PlanReq, id: plinth_engines::EngineId, file: &str) ->
     Ok(())
 }
 
-async fn plan_native_hub(app: &Arc<App>, root: &Path, hw: &plinth_runtime::HardwareProfile, facts: &plinth_engines::HardwareFacts, rep: &plinth_hub::ProbeReport, file: &str, pack: native_hub::Pack<'_>) -> Result<Value, String> {
+fn parse_plan_build(id: plinth_engines::EngineId, text: Option<&str>) -> Result<Option<plinth_engines::BuildRef>, String> {
+    match text.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(value) => plinth_engines::engine_build::parse_build_ref(id, value)
+            .map(Some)
+            .ok_or_else(|| err(Code::NoBuild, &[("engine", json!(qeng::label(id)))])),
+    }
+}
+
+async fn plan_native_hub(app: &Arc<App>, root: &Path, hw: &plinth_runtime::HardwareProfile, facts: &plinth_engines::HardwareFacts, rep: &plinth_hub::ProbeReport, file: &str, pack: native_hub::Pack<'_>, selected_build: Option<&str>) -> Result<Value, String> {
+    let id = pack.engine;
+    let _ = parse_plan_build(id, selected_build)?;
     // Native packs and engine builds stay Hugging Face/GitHub downloads: ModelScope is a model-file
     // source only. Refusing here beats downloading a pack whose companion set is not on ModelScope.
     if rep.source == RepoSource::ModelScope {
@@ -1056,21 +1075,25 @@ async fn plan_native_hub(app: &Arc<App>, root: &Path, hw: &plinth_runtime::Hardw
             "native packs (.strata/.basalt/.ninfer) are downloaded from Hugging Face only; choose the same model on Hugging Face for its pack",
         )));
     }
-    let id = pack.engine;
     if id == plinth_engines::EngineId::Strata {
         native_hub::inspect_strata(app, &rep.repo, &rep.revision, file).await?;
     } else if id == plinth_engines::EngineId::Ninfer {
         // Inspection returns the full file set declared by the pack directory, including
         // continuations whose names do not follow the optional `.part-NNNN` convention.
         let selected = native_hub::inspect_ninfer(app, &rep.repo, &rep.revision, file, &rep.repo_files).await?;
-        return finish_native_plan(app, root, hw, facts, rep, file, id, selected).await;
+        return finish_native_plan(app, root, hw, facts, rep, file, id, selected, selected_build).await;
     }
     let selected: Vec<plinth_hub::repo::RepoFile> = pack.files.iter().map(|f| (*f).clone()).collect();
-    finish_native_plan(app, root, hw, facts, rep, file, id, selected).await
+    finish_native_plan(app, root, hw, facts, rep, file, id, selected, selected_build).await
 }
 
 fn native_missing_engine_problems(id: plinth_engines::EngineId, install: &Value) -> Vec<Value> {
-    if id == plinth_engines::EngineId::Ninfer && install["launch_ready"].as_bool() != Some(true) {
+    // A discoverable build is preparable: qeng::run imports it after the pack download. Only
+    // refuse when neither an installed nor a discoverable build can launch the pack.
+    if id == plinth_engines::EngineId::Ninfer
+        && install["launch_ready"].as_bool() != Some(true)
+        && install["preparable"].as_bool() != Some(true)
+    {
         vec![Coded::new(Code::QengNinferMissing).with("engine", json!(id.label())).to_json()]
     } else {
         Vec::new()
@@ -1079,11 +1102,12 @@ fn native_missing_engine_problems(id: plinth_engines::EngineId, install: &Value)
 
 async fn finish_native_plan(
     app: &Arc<App>, root: &Path, hw: &plinth_runtime::HardwareProfile, facts: &plinth_engines::HardwareFacts,
-    rep: &plinth_hub::ProbeReport, file: &str, id: plinth_engines::EngineId, selected: Vec<plinth_hub::repo::RepoFile>,
+    rep: &plinth_hub::ProbeReport, file: &str, id: plinth_engines::EngineId, selected: Vec<plinth_hub::repo::RepoFile>, selected_build: Option<&str>,
 ) -> Result<Value, String> {
     let free = free_bytes_for(hw, root);
+    let chosen_build = parse_plan_build(id, selected_build)?;
     let (a, r, f) = (app.clone(), root.to_path_buf(), facts.clone());
-    let install = tokio::task::spawn_blocking(move || qeng::native_install_estimate_blocking(&a, &r, id, &f, free)).await.map_err(|e| e.to_string())?.map_err(|e| e.plain())?;
+    let install = tokio::task::spawn_blocking(move || qeng::native_install_estimate_blocking(&a, &r, id, &f, free, chosen_build.as_ref())).await.map_err(|e| e.to_string())?.map_err(|e| e.plain())?;
     let engine_bytes = install["download_bytes"].as_u64().unwrap_or(0);
     let files: Vec<_> = selected.iter().map(|f| (f.path.clone(), f.size, f.sha256.clone())).collect();
     let space = space::plan(root, &rep.repo, &rep.revision, &files, Some(file), 0);
@@ -1097,11 +1121,11 @@ async fn finish_native_plan(
     let big = Big { download_bytes: fetch, write_bytes: 0, target: root.to_path_buf(), ledger_root: root.to_path_buf(), free_bytes: free };
     let start_big = Big { download_bytes: fetch.saturating_add(engine_bytes), write_bytes: write, ..big.clone() };
     let problems = |b: &Big| b.refused().into_iter().chain(space.problem()).map(|c| c.to_json()).collect::<Vec<_>>();
-    // NInfer has no installer route: without an installed build neither a model download nor a
-    // launch can succeed. Surface that missing prerequisite as a plan problem, not only a badge.
+    // NInfer has no installer route: without a usable build a launch cannot succeed, so refuse
+    // Prepare+Start before any download. Download Only remains valid and keeps its own problems.
     let missing_engine = native_missing_engine_problems(id, &install);
-    let start_problems: Vec<Value> = missing_engine.iter().cloned().chain(problems(&start_big)).collect();
-    let problems: Vec<Value> = missing_engine.into_iter().chain(problems(&big)).collect();
+    let start_problems: Vec<Value> = missing_engine.into_iter().chain(problems(&start_big)).collect();
+    let problems: Vec<Value> = problems(&big);
     let key = app.next_id("plan");
     let pj = json!({
         "id": key, "repo": rep.repo, "file": file, "quant": id.label(), "engine": id.as_str(), "engine_name": id.label(),
@@ -1112,6 +1136,7 @@ async fn finish_native_plan(
         "library_root": root.to_string_lossy(), "downloads": downloads, "download_gb": gb(fetch), "reuse_gb": gb(reuse),
         "space": space, "disk_needed_gb": gb(space.volumes[0].peak), "free_gb": free.map(gb),
         "native_download": { "engine_bytes": engine_bytes, "start_confirm": start_big.json(), "start_problems": start_problems },
+        "selected_build": install["selected_build"],
         "ok": problems.is_empty(), "problems": problems, "confirm": big.json(), "engine_install": {
             "needed": install["installed"] == false, "label": id.label(), "size_mb": engine_bytes / 1_000_000,
             "engine_missing": install["engine_missing"], "download_available": install["download_available"],
@@ -2336,6 +2361,11 @@ async fn verify_resolved_plan_shards(root: &Path, repo: &str, plan: &PlanRec) ->
 }
 
 async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engines::EngineId, hw: &Arc<plinth_runtime::HardwareProfile>, root: &Path, name: String, quant: String, verdict: Value) -> Result<Value, String> {
+    plan_q4_with_build(app, h, req, id, hw, root, name, quant, verdict, None).await
+}
+
+async fn plan_q4_with_build(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engines::EngineId, hw: &Arc<plinth_runtime::HardwareProfile>, root: &Path, name: String, quant: String, verdict: Value, selected_build: Option<&str>) -> Result<Value, String> {
+    let chosen_build = parse_plan_build(id, selected_build)?;
     let file = req.file.clone().unwrap_or_default();
     let listed_id = req.library_id.as_deref().map(str::trim).filter(|id| !id.is_empty()).map(str::to_string);
     let selection = if req.revision.is_none() {
@@ -2392,7 +2422,7 @@ async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engine
             return Err(e);
         }
         // the plan may read the official Basalt base pack once too (when Plinth holds no digest for it), with the same progress
-        let plan = qeng::plan_blocking_for_model(&a, &r, id, &mpath, ple_model_id.as_deref(), &f, free, &sink);
+        let plan = qeng::plan_blocking_for_model_with_build(&a, &r, id, &mpath, ple_model_id.as_deref(), chosen_build.as_ref(), &f, free, &sink);
         sink.finish();
         plan
     })
@@ -2482,7 +2512,7 @@ async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engine
         "source_order": "huggingface_only", "source_plan": [],
         "download_gb": gb(install_bytes), "reuse_gb": model_gb, "disk_needed_gb": gb(install_bytes + write_bytes), "free_gb": free.map(gb),
         "ok": problems.is_empty(), "problems": problems, "needs_convert": qp.needs_prepare, "convert_ready": derived_ready, "verdict": verdict,
-        "engine_install": q["engine_install"], "confirm": big_json, "q4": q,
+        "engine_install": q["engine_install"], "confirm": big_json, "selected_build": q["selected_build"], "q4": q,
         // What this PC's own copy of the model says about pictures, and what a run of it would say (issue #282): the
         // request is the model's own files with the saved choice, the run's answer is unknown until something runs.
         "multimodal": plan_multimodal(root, &req.repo, &file_name),
@@ -2527,14 +2557,16 @@ mod tests {
     use plinth_engines::types::PresetId;
 
     #[test]
-    fn native_hub_plan_surfaces_a_missing_ninfer_build_before_download_or_start() {
-        let missing = json!({ "installed": false, "launch_ready": false, "selected_build": null });
+    fn native_hub_plan_refuses_only_unpreparable_ninfer_start_until_build_exists() {
+        let missing = json!({ "installed": false, "launch_ready": false, "preparable": false, "selected_build": null });
         let problems = native_missing_engine_problems(plinth_engines::EngineId::Ninfer, &missing);
         assert_eq!(problems.len(), 1);
         assert_eq!(problems[0]["code"], json!("qeng_ninfer_missing"));
         assert_eq!(problems[0]["params"]["engine"], json!("NInfer"));
-        let installed = json!({ "installed": true, "launch_ready": true, "selected_build": { "version": "120a" } });
+        let installed = json!({ "installed": true, "launch_ready": true, "preparable": true, "selected_build": { "version": "120a" } });
         assert!(native_missing_engine_problems(plinth_engines::EngineId::Ninfer, &installed).is_empty());
+        let discoverable = json!({ "installed": false, "launch_ready": false, "preparable": true, "selected_build": null });
+        assert!(native_missing_engine_problems(plinth_engines::EngineId::Ninfer, &discoverable).is_empty(), "a discoverable build is imported by qeng::run after download");
         assert!(native_missing_engine_problems(plinth_engines::EngineId::Strata, &missing).is_empty());
     }
 
