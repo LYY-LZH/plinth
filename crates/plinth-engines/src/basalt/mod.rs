@@ -41,6 +41,7 @@ use crate::model_digest;
 use crate::native_step;
 use crate::qwen4::{self, Gate, GGUF_SHARDS};
 
+pub mod bridge;
 pub mod mtp;
 pub mod native_pack;
 pub mod notice;
@@ -2552,7 +2553,11 @@ impl EngineAdapter for BasaltAdapter {
         let pairing = crate::vision::resolve(model.first(), opts.mmproj.as_ref());
         let projector = pairing.file.clone();
         let (build, other_build) = self.pick_build_for(opts, model)?;
-        let input_identity = Some(qwen4::input_identity(&self.library, model));
+        let pinned_vision = Some(match &projector {
+            Some(file) => MmprojChoice::File(file.clone()),
+            None => MmprojChoice::Off,
+        });
+        let input_identity = Some(qwen4::basalt_input_identity(&self.library, model, pinned_vision.as_ref()));
         // A GGUF is always its own conversion on Basalt. The native pack is offered as a separate model on the prepare page and in
         // the notice (see `native_pack::offer`); it is never planned, prepared or started in place of this file.
         let (adapter, rq, mtp_plan, model_warnings) = pack_decisions(&build.build.version, model)?;
@@ -2667,10 +2672,7 @@ impl EngineAdapter for BasaltAdapter {
         // the projector is an explicit choice from here on: prepare converts with the very file this plan showed, and a file that
         // disappeared in between is a refusal, not a pack that quietly has no tower
         let mut plan_options = opts.clone();
-        plan_options.mmproj = Some(match projector {
-            Some(file) => MmprojChoice::File(file),
-            None => MmprojChoice::Off,
-        });
+        plan_options.mmproj = pinned_vision;
         Ok(PrepPlan { engine: EngineId::Basalt, model: model.clone(), options: plan_options, build, steps, extra_disk_bytes: extra, warnings, derived: derived_plan, write_cap: None, input_identity, native_pack: None })
     }
 
@@ -2688,6 +2690,9 @@ impl EngineAdapter for BasaltAdapter {
     }
 
     fn prepare(&self, plan: &PrepPlan, sink: &dyn Progress) -> Result<Prepared> {
+        // Report a vanished pinned projector even for a preview. Never fall back to a
+        // text-only conversion. Native packs use only their own embedded tower.
+        let projector = if plan.native_pack.is_none() { checked_projector(plan)? } else { None };
         // the files must be the ones the plan was approved for, before any derived folder is looked up or reused
         qwen4::check_approved_inputs(&self.library, plan)?;
         // The plan chose the native pack: it is read once here when its digest record was lost (or the file was
@@ -2697,7 +2702,6 @@ impl EngineAdapter for BasaltAdapter {
             let sha = model_digest::ensure(&self.library, "basalt native pack", pack, sink)?;
             return native_prepared(plan, pack, &sha);
         }
-        let projector = checked_projector(plan)?;
         let (dir, st) = self.pack_status_for(&plan.build, &plan.model, projector.as_deref())?;
         // a pack that is not there is converted; a pack that was checked under an older rule is kept and its checks run again. Either
         // way the pack is used only when the checks of the rule in force passed (`prepared_readonly` says so).
@@ -4385,13 +4389,13 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
             native_pack: None,
         };
         // nobody has read the file: the plan carries a preview, and prepare refuses it
-        let preview = qwen4::input_identity(&lib, &m);
+        let preview = qwen4::basalt_input_identity(&lib, &m, None);
         assert!(!preview.hashed);
         let e = ad.prepare(&plan_with(preview), &crate::adapter::NoProgress).unwrap_err();
         assert_eq!(e.coded().code, Code::PlanInputsUnresolved, "{e}");
         // read once, the plan carries the content identity the user approves
         qwen4::resolve_content(&lib, &m, &crate::adapter::NoProgress).unwrap();
-        let approved = plan_with(qwen4::input_identity(&lib, &m));
+        let approved = plan_with(qwen4::basalt_input_identity(&lib, &m, None));
         assert!(approved.input_identity.as_ref().unwrap().hashed);
         // another file of the same size takes the place of the model after the approval
         let mut bytes = std::fs::read(&f).unwrap();

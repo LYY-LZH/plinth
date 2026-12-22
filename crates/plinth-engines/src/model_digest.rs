@@ -90,6 +90,19 @@ pub fn ensure(lib: &Library, role: &str, path: &Path, sink: &dyn Progress) -> Re
     if let Some(sha) = known(lib, path) {
         return Ok(sha);
     }
+    hash_and_record(lib, role, path, sink, false)
+}
+
+/// A fresh approval must recover even when an in-place edit missed every cache
+/// sample. Re-read the selected input, keeping the original provenance on a match.
+/// This is a planning operation. Refusing an old approval must stay read-only.
+pub fn refresh(lib: &Library, role: &str, path: &Path, sink: &dyn Progress) -> Result<String> {
+    hash_and_record(lib, role, path, sink, true)
+}
+
+fn hash_and_record(lib: &Library, role: &str, path: &Path, sink: &dyn Progress, refresh: bool) -> Result<String> {
+    let change = || refresh.then(|| plinth_runtime::digests::change_stamp(path));
+    let stamp = change();
     let before = stat(path).ok_or_else(|| Error::Unsupported(format!("{role}: {} cannot be read.", path.display())))?;
     let total = before.0;
     let task = format!("hash {role}");
@@ -116,10 +129,12 @@ pub fn ensure(lib: &Library, role: &str, path: &Path, sink: &dyn Progress) -> Re
         }
     }
     let sha = hex::encode(h.finalize());
-    if stat(path) != Some(before) || done != total {
+    if stat(path) != Some(before) || done != total || change() != stamp {
         return Err(Error::Unsupported(format!("{role}: {} changed while it was being read, so its SHA-256 is not recorded. Nothing is converted.", path.display())));
     }
-    record_at(lib, path, &sha, Origin::Local, before)?;
+    if !refresh || known(lib, path).as_ref() != Some(&sha) {
+        record_at(lib, path, &sha, Origin::Local, before)?;
+    }
     Ok(sha)
 }
 #[cfg(test)]

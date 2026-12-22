@@ -667,6 +667,14 @@ impl Definition {
         }
     }
 
+    /// The content identity this recorded definition was explicitly approved for.
+    pub fn approved_inputs(&self) -> Option<&str> {
+        match &self.0 {
+            Wire::Legacy(_) => None,
+            Wire::Recorded(record) => Some(&record.approved_inputs),
+        }
+    }
+
     /// Match a fresh resolution for this alias. Ignore diagnostics, timestamps
     /// and lifecycle policy. The caller still checks permissions and trust.
     pub fn recheck(

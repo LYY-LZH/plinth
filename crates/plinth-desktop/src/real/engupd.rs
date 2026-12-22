@@ -610,14 +610,15 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
         return Err(UiErr::new(Coded::new(Code::UpdateUnverified).with("build", info.latest_version.clone().unwrap_or_default()).with("via", via).with("has_token", false), &[]));
     }
     let host = engine::ensure_host(app, handle, &root).await?;
-    let workbench = if model_up && matches!(engine, EngineId::LlamaCpp | EngineId::Polystrata) {
+    let workbench = if model_up && matches!(engine, EngineId::LlamaCpp | EngineId::Polystrata | EngineId::Basalt) {
         engine::workbench::Restart::capture(app, &host).await?
     } else { None };
     let adopted_restart = if model_up && workbench.is_none() { adopted_restart_match(app, &host) } else { None };
     let has_restart = adopted_restart.is_some() || workbench.is_some();
     let previous_build = if has_restart { host.running().map(|run| run.build) } else { None };
     let mut old_pointer = if has_restart { plinth_engines::active::read(&EngLibrary::new(&root), engine) } else { None };
-    let stop_first = model_up && !(engine == EngineId::Polystrata && workbench.is_some());
+    let staged = matches!(engine, EngineId::Polystrata | EngineId::Basalt) && workbench.is_some();
+    let stop_first = model_up && !staged;
     if stop_first {
         mark_switching(app, handle, None)?;
     } else if let Some((_, page)) = &workbench {
@@ -630,7 +631,7 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
     let update_options = UpdateOptions { smoke_model: sample, ..Default::default() };
     #[cfg(test)]
     app.cross_test_gate("engupd.staging").await;
-    let res = if engine == EngineId::Polystrata {
+    let res = if staged {
         if let Some((plan, page)) = workbench.as_ref() {
             let plan = plan.clone();
             let (app, handle, id) = (app.clone(), handle.clone(), page.instance_id.clone());
@@ -660,25 +661,38 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
         });
     }
     use engine::workbench::Resume;
-    let restart = |follow: bool| {
+    let basalt_switch = res.as_ref().ok().and_then(|r| r.basalt_switch.as_ref());
+    let restart = |follow: bool, restored: Option<plinth_engines::active::ActivePointer>| {
         let (workbench, adopted_restart, host, previous_build) = (&workbench, &adopted_restart, &host, &previous_build);
         async move {
+            let expected = if engine == EngineId::Basalt && follow {
+                let switch = plinth_engines::active::BasaltSwitch::required(basalt_switch).map_err(|e| errors::from_engines(&e))?;
+                switch.check().map_err(|e| errors::from_engines(&e))?;
+                Some(switch.selected())
+            } else {
+                restored.as_ref()
+            };
             if let Some((plan, page)) = workbench.as_ref() {
                 let build = if follow { None } else { previous_build.clone() };
-                plan.resume(app, handle, host, page.clone(), build).await
+                if engine == EngineId::Basalt {
+                    plan.resume_checked(app, handle, host, page.clone(), build, expected).await
+                } else {
+                    plan.resume(app, handle, host, page.clone(), build).await
+                }
             } else {
                 let matched = adopted_restart.as_ref().expect("checked restart");
                 super::prepare::start_adopted_inner_for_update(app, Some(handle), matched, None, follow, true, previous_build.clone()).await.map(|()| Resume::Started)
             }
         }
     };
-    let should_restart = has_restart && host.adopted_run().is_none() && res.is_ok() && host.running().is_none();
+    let should_restart = has_restart && host.adopted_run().is_none() && res.is_ok() && host.running().is_none()
+        && !(engine == EngineId::Basalt && staged && !follow_active);
     let mut stopped_by_user = false;
     let mut stop_error = None;
     let restart_error = if should_restart {
         #[cfg(test)]
         app.cross_test_gate("engupd.stopped").await;
-        match restart(follow_active).await {
+        match restart(follow_active, None).await {
             Ok(Resume::Started) => None,
             Ok(Resume::Stopped) => { stopped_by_user = true; None }
             // The build started. Failed cleanup must not undo the selection
@@ -708,6 +722,16 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
             let operation = host.operation().await;
             if host.running().is_some() {
                 recovery_error = Some("a newer model started before the old build could be restored; the successor was left running".into());
+            } else if engine == EngineId::Basalt {
+                match plinth_engines::active::BasaltSwitch::required(basalt_switch)
+                    .and_then(|s| s.restore("restored after adopted update restart failed"))
+                {
+                    Ok(pointer) => {
+                        restored_selection = Some(pointer);
+                        pointer_restored = true;
+                    }
+                    Err(e) => recovery_error = Some(e.to_string()),
+                }
             } else {
                 match old_pointer.as_ref() {
                     Some(pointer) => {
@@ -733,11 +757,16 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
                     pointer_restored = false;
                     recovery_error = Some("the selected build changed before recovery; it was left untouched".into());
                 } else {
-                    match restart(false).await {
+                    match restart(false, restored_selection.clone()).await {
                         Ok(Resume::Started) => recovered = true,
                         Ok(Resume::Stopped) => stopped_by_user = true,
                         Ok(Resume::StopFailed(e)) => stop_error = Some(e),
-                        Err(recovery) => recovery_error = Some(format!("{err:?}; {recovery:?}")),
+                        Err(recovery) => {
+                            if engine == EngineId::Basalt && plinth_engines::active::read(&EngLibrary::new(&root), engine) != restored_selection {
+                                pointer_restored = false;
+                            }
+                            recovery_error = Some(format!("{err:?}; {recovery:?}"));
+                        }
                     }
                 }
             }
@@ -830,13 +859,19 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
                 u.active_version = selected_version();
                 u.message = format!("{} The previous build was restored, but the adopted model could not start on it either: {why}", u.message);
             } else {
-                if engine == EngineId::Polystrata && workbench.is_some() {
+                if staged || engine == EngineId::Basalt {
                     u.outcome = UpdateOutcome::Failed;
                     u.failed_step = Some("restart".into());
                     u.result = Coded::new(Code::UpdateSwitchFailed);
                     u.active_version = selected_version();
                 }
-                u.message = format!("{} The adopted model could not be restored either: {why}", u.message);
+                if engine == EngineId::Basalt {
+                    u.previous_build = None;
+                    u.message = format!("The Basalt restart failed ({}). The previous selection could not be recovered: {why}",
+                        restart_error.as_ref().map(UiErr::english).unwrap_or_default());
+                } else {
+                    u.message = format!("{} The adopted model could not be restored either: {why}", u.message);
+                }
             }
         }
     }
@@ -1134,6 +1169,7 @@ mod tests {
             elapsed_ms: 1,
         };
         let mut r = UpdateAndRestart {
+            basalt_switch: None,
             update: Some(report),
             update_error: None,
             kept_running: false,

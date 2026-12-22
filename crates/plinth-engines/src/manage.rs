@@ -811,9 +811,9 @@ fn review_instance_draft(
 /// digest record, else one hashing pass. A file whose content is not the recorded hash is the
 /// structural block `instance_model_mismatch` and is answered here, before any child process.
 ///
-/// The registry's runner speaks the engine contract; this release has one bridge over the existing
-/// adapters (llama.cpp, `llama_cpp::bridge`), so an instance of another engine is refused with
-/// `engine_unavailable` rather than started through a second, older path.
+/// The registry's runner speaks the engine contract. The existing llama.cpp, PolyStrata and Basalt
+/// adapters have bridges; an instance of another engine is refused with `engine_unavailable` rather
+/// than started through a second, older path.
 fn prepare_launch(inner: &Inner, def: &crate::instances::Instance) -> Result<crate::instances::InstanceLaunch, ManageError> {
     let engine_id = def.engine.id;
     // What the record selects, resolved against the builds installed now: a pinned build is used
@@ -858,6 +858,13 @@ fn prepare_launch(inner: &Inner, def: &crate::instances::Instance) -> Result<cra
     let plan = adapter.plan_for_hardware(&model, &options, &hw).map_err(|e| manage_error(&e, 400, Code::InstanceInvalid))?;
     let plan = adapter.resolve_inputs(plan, &NoProgress).map_err(|e| manage_error(&e, 400, Code::InstanceInvalid))?;
     let prepared = adapter.prepare(&plan, &NoProgress).map_err(|e| manage_error(&e, 400, Code::InstanceInvalid))?;
+    // Basalt's ordinary adapter already checked this plan's approved inputs. Only its serving
+    // Python remains to bind here; a schema-1 instance is not given a synthetic schema-2 approval.
+    let prepared = if engine_id == EngineId::Basalt {
+        crate::basalt::bridge::bind_prepared(prepared).map_err(|e| manage_error(&e, 400, Code::InstanceInvalid))?
+    } else {
+        prepared
+    };
     let build = prepared.build.clone();
     let engine: Arc<dyn crate::contract::Engine> = match engine_id {
         // The registry's probe runner belongs to the start path: a record that names its cards itself is only honoured
@@ -872,8 +879,12 @@ fn prepare_launch(inner: &Inner, def: &crate::instances::Instance) -> Result<cra
             adapter.clone(),
             &build,
         )),
+        EngineId::Basalt => Arc::new(crate::basalt::bridge::BasaltEngine::for_build_shared(
+            adapter.clone(),
+            &build,
+        )),
         other => {
-            return Err(ManageError::new(400, Code::EngineUnavailable, format!("{} has no launch bridge yet: in this release an instance can start llama.cpp or PolyStrata only", other.label())).with("engine", other.as_str()));
+            return Err(ManageError::new(400, Code::EngineUnavailable, format!("{} has no launch bridge yet: in this release an instance can start llama.cpp, PolyStrata or Basalt only", other.label())).with("engine", other.as_str()));
         }
     };
     let preset = adapter
@@ -885,7 +896,11 @@ fn prepare_launch(inner: &Inner, def: &crate::instances::Instance) -> Result<cra
     // port is the launch's argument, never a field of the prepared plan.
     let prepared = crate::contract::Prepared {
         build: crate::contract::EngineBuild::of(&build),
-        model: crate::llama_cpp::bridge::model_ref(&prepared.model),
+        model: if engine_id == EngineId::Basalt {
+            crate::basalt::bridge::model_ref(&prepared.model)
+        } else {
+            crate::llama_cpp::bridge::model_ref(&prepared.model)
+        },
         options: prepared.options.clone(),
         artifacts: prepared.artifacts.clone(),
         fingerprint: prepared.fingerprint.clone(),

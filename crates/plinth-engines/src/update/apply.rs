@@ -68,9 +68,14 @@ impl Updater {
     /// running, the download is over the limit, cancelled). Everything that goes wrong after the
     /// download begins comes back as `Ok(report)` with `outcome == Failed` and the old build active.
     pub fn update(&self, engine: EngineId, opts: &UpdateOptions, sink: &dyn Progress) -> Result<UpdateReport> {
+        self.update_with_switch(engine, opts, sink, &mut None)
+    }
+
+    pub(crate) fn update_with_switch(&self, engine: EngineId, opts: &UpdateOptions, sink: &dyn Progress,
+        switch: &mut Option<crate::active::BasaltSwitch>) -> Result<UpdateReport> {
         if opts.force_refresh { self.clear_check_cache(); }
         if engine != EngineId::LlamaCpp {
-            return self.update_other(engine, opts, sink);
+            return self.update_other(engine, opts, sink, switch);
         }
         let t0 = Instant::now();
         let installed = builds::installed(&self.lib);

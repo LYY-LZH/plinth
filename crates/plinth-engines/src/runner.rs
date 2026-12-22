@@ -433,6 +433,7 @@ impl<'a> LaunchRequest<'a> {
 /// anywhere in this module: two runners constructed for two aliases of the same model are fully
 /// independent (own port reservation, own job, own stdin pipe, own logs, own operation lock).
 pub struct InstanceRunner {
+    pub(crate) basalt_update: Option<crate::active::BasaltPublication>,
     /// Unique identity of this runner value (see [`RunnerToken`]).
     id: u64,
     alias: String,
@@ -507,6 +508,7 @@ struct Shared {
 /// relaunch runs exactly the same health → ownership → warmup gate as the first launch.
 #[derive(Clone)]
 struct GateParts {
+    basalt_update: Option<crate::active::BasaltPublication>,
     inner: Arc<StdMutex<Shared>>,
     alias: String,
     http: reqwest::Client,
@@ -536,6 +538,7 @@ impl GateParts {
         let poll = poll_interval
             .unwrap_or_else(|| *self.poll_interval.lock().unwrap_or_else(|p| p.into_inner()));
         let mut deadline: Option<Instant> = None;
+        let mut warmup_timeout = None;
         let health_path = spec.endpoint.health_path.clone();
         loop {
             // A crash recorded a moment earlier is never overwritten by a late answer.
@@ -586,6 +589,11 @@ impl GateParts {
                     .or_else(|| *self.ready_timeout.lock().unwrap_or_else(|p| p.into_inner()))
                     .unwrap_or(health.ready_timeout);
                 deadline = Some(Instant::now() + timeout);
+                // Basalt's first completion can take much longer than a health
+                // probe. Preserve the supervisor's configured warm-up budget.
+                if spec.engine_id.as_engine_id() == Some(crate::EngineId::Basalt) {
+                    warmup_timeout = Some(timeout);
+                }
             }
             match health.state.clone() {
                 Readiness::Ready => {
@@ -610,7 +618,7 @@ impl GateParts {
                     // refusal is never re-read as a pass: the engine's text is kept verbatim.
                     if let Some(warmup) = &health.warmup {
                         if let Err(failure) = self
-                            .perform_warmup(spec, warmup.path.as_str(), warmup.max_tokens)
+                            .perform_warmup(spec, warmup.path.as_str(), warmup.max_tokens, warmup_timeout)
                             .await
                         {
                             return GateOutcome::Failed(failure);
@@ -635,6 +643,12 @@ impl GateParts {
                         }
                     }
                     {
+                        // A route becomes visible here, before the desktop adopts it.
+                        // Serialize the full selection check and this transition with writers.
+                        let _selection = match self.basalt_update.as_ref().map(crate::active::BasaltPublication::lock).transpose() {
+                            Ok(lock) => lock,
+                            Err(e) => return GateOutcome::Failed(RunnerFailure::Refused { detail: e.to_string() }),
+                        };
                         let mut s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
                         if s.generation == spawned.generation && s.state == RunnerState::Starting {
                             s.state = RunnerState::Running;
@@ -713,6 +727,7 @@ impl GateParts {
         spec: &ContractLaunchSpec,
         path: &str,
         max_tokens: u32,
+        timeout: Option<Duration>,
     ) -> std::result::Result<(), RunnerFailure> {
         let model = spec.endpoint.alias.clone();
         let body = serde_json::json!({
@@ -723,13 +738,12 @@ impl GateParts {
         })
         .to_string();
         let url = format!("http://127.0.0.1:{}{path}", spec.endpoint.port);
-        let resp = self
-            .http
-            .post(&url)
-            .header("content-type", "application/json")
-            .body(body)
-            .send()
-            .await;
+        let request = self.http.post(&url).header("content-type", "application/json").body(body);
+        let request = match timeout {
+            Some(limit) => request.timeout(limit),
+            None => request,
+        };
+        let resp = request.send().await;
         match resp {
             Ok(r) if r.status().is_success() => Ok(()),
             Ok(r) => {
@@ -808,6 +822,7 @@ impl InstanceRunner {
             .expect("reqwest client");
         let (events, _) = broadcast::channel(64);
         Ok(Self {
+            basalt_update: None,
             id: NEXT_RUNNER_ID.fetch_add(1, Ordering::Relaxed),
             alias,
             library,
@@ -859,6 +874,7 @@ impl InstanceRunner {
 
     fn gate_parts(&self) -> GateParts {
         GateParts {
+            basalt_update: self.basalt_update.clone(),
             inner: self.inner.clone(),
             alias: self.alias.clone(),
             http: self.http.clone(),

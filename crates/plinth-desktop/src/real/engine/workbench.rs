@@ -43,8 +43,8 @@ fn proof_stamp(
 }
 
 #[derive(Clone)]
-pub(super) struct Request {
-    pub route: Route,
+pub(super) struct Request<R = Route> {
+    pub route: R,
     pub library: EngLibrary,
     pub id: String,
     pub model: ModelFiles,
@@ -354,19 +354,34 @@ impl Request {
 #[derive(Clone)]
 pub(in crate::real) struct Restart {
     ad: AdoptedRun,
-    req: Request,
+    req: RestartRequest,
     inputs: InputIdentity,
     identity: LaunchIdentity,
 }
 
+#[derive(Clone)]
+enum RestartRequest {
+    Workbench(Request),
+    Basalt(Request<Arc<dyn EngineAdapter>>),
+}
+
 impl Restart {
-    /// Re-plan the running PolyStrata route against the build the update just made active, without
+    pub(super) fn basalt(
+        ad: AdoptedRun, req: Request<Arc<dyn EngineAdapter>>, inputs: InputIdentity, identity: LaunchIdentity,
+    ) -> Self {
+        Self { ad, req: RestartRequest::Basalt(req), inputs, identity }
+    }
+
+    /// Re-plan the approved route against the build the update just made active, without
     /// converting, starting or stopping anything. The caller runs this under the host operation
-    /// lock before the adopted runner is stopped; a missing or stale tokenizer refuses the switch
+    /// lock before the adopted runner is stopped. A missing or stale artifact refuses the switch
     /// and leaves the running publication untouched.
     pub(in crate::real) fn preflight_update_build(&self, expected_to: &str) -> Result<(), UiErr> {
-        let Route::Polystrata(adapter, approved) = &self.req.route else { return Ok(()); };
-        let req = &self.req;
+        let req = match &self.req {
+            RestartRequest::Basalt(req) => return basalt_approved::preflight(req, &self.inputs, expected_to),
+            RestartRequest::Workbench(req) => req,
+        };
+        let Route::Polystrata(adapter, approved) = &req.route else { return Ok(()); };
         let map = |e| errors::from_engines(&e);
         let (model, inputs) = ResolvedInputs::open(req.model.first(), &req.opts, adapter.side_inputs()).map_err(map)?;
         if model.shards != req.model.shards || model.companions != req.model.companions {
@@ -405,6 +420,13 @@ impl Restart {
         let restart = layer.workbench.lock().unwrap().clone().filter(|r| r.ad == ad)
             .ok_or_else(|| changed("workbench restart ownership changed"))?;
         let page = app.instance.lock().unwrap().clone();
+        if let RestartRequest::Basalt(req) = &restart.req {
+            if page.alias != ad.alias || req.opts.alias.as_ref() != Some(&ad.alias)
+                || restart.identity.effective.alias.as_ref() != Some(&ad.alias)
+            {
+                return Err(changed("the approved Basalt route changed before the update"));
+            }
+        }
         if page.instance_id != adopted_page_token(&ad) || host.adopted_run().as_ref() != Some(&ad) {
             return Err(UiErr::of(Coded::new(Code::SwitchBusy)));
         }
@@ -419,8 +441,15 @@ impl Restart {
 
     /// Only a verified replacement can reach the final user-requested stop.
     pub(in crate::real) async fn resume(
-        &self, app: &Arc<App>, handle: &AppHandle, host: &Arc<EngineHost>, mut page: Instance,
+        &self, app: &Arc<App>, handle: &AppHandle, host: &Arc<EngineHost>, page: Instance,
         build: Option<BuildRef>,
+    ) -> Result<Resume, UiErr> {
+        self.resume_checked(app, handle, host, page, build, None).await
+    }
+
+    pub(in crate::real) async fn resume_checked(
+        &self, app: &Arc<App>, handle: &AppHandle, host: &Arc<EngineHost>, mut page: Instance,
+        build: Option<BuildRef>, expected: Option<&plinth_engines::active::ActivePointer>,
     ) -> Result<Resume, UiErr> {
         let _gate = app.switch_gate.lock().await;
         let _op = host.operation().await;
@@ -430,19 +459,37 @@ impl Restart {
             return Ok(Resume::Stopped);
         }
         let layer = instances::layer(app)?;
+        let library = match &self.req {
+            RestartRequest::Workbench(req) => &req.library,
+            RestartRequest::Basalt(req) => &req.library,
+        };
         if host.running().is_some() || host.supervisor.status().await.is_some()
-            || !same_host_root(&app.library_root().await, self.req.library.root())
+            || !same_host_root(&app.library_root().await, library.root())
             || !app.slot.try_lock().is_ok_and(|slot| matches!(&*slot, Slot::Host(h) if Arc::ptr_eq(h, host)))
             || !layer.workbench.lock().unwrap().as_ref().is_some_and(|s| s.ad == self.ad)
         {
             return Err(UiErr::of(Coded::new(Code::SwitchBusy)));
         }
-        let mut req = self.req.clone();
-        req.opts.build = build;
-        req.hw = host.hardware_after_stop(&req.hw);
-        // Stop is a launch veto, not a settings error. A genuine error must
-        // reach the updater even when Stop arrived while the child was starting.
-        let started = start(app, req, host, layer, Some(self), || Ok(true)).await;
+        // Stop is a launch veto. Preserve a genuine launch failure for rollback.
+        let started = match &self.req {
+            RestartRequest::Workbench(req) => {
+                let mut req = req.clone();
+                req.opts.build = build;
+                req.hw = host.hardware_after_stop(&req.hw);
+                start(app, req, host, layer, Some(self), || Ok(true)).await
+            }
+            RestartRequest::Basalt(req) => {
+                // Recheck after the operation and library gates and again at both
+                // reservation boundaries. No pointer lock is held during launch.
+                let expected = expected.ok_or_else(|| changed("missing Basalt restart selection"))?;
+                let changed_selection = || plinth_engines::active::read(&req.library, EngineId::Basalt).as_ref() != Some(expected);
+                if changed_selection() {
+                    return Err(changed("the active Basalt selection changed before restart"));
+                }
+                basalt_approved::resume(req, host, &layer, build, &self.inputs, &self.identity, expected,
+                    || self.stopped_by_user(app) || changed_selection()).await
+            }
+        };
         #[cfg(test)]
         if started.is_err() {
             app.cross_test_gate("workbench.resume_failed").await;
@@ -763,7 +810,7 @@ pub(super) async fn start(
             native_messages: false,
             options: fresh.effective,
         };
-        Ok(Outcome::Started(report, watch, Restart { ad, req, inputs, identity: fresh.identity }))
+        Ok(Outcome::Started(report, watch, Restart { ad, req: RestartRequest::Workbench(req), inputs, identity: fresh.identity }))
     }
     .await;
     if result.is_err() && existing.is_none() {
