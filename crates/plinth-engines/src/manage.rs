@@ -245,14 +245,18 @@ fn collect(root: &Path, out: &mut Vec<LibraryModel>) {
                 Some(_) => continue, // a later part of a split model
                 None => (1, file.size),
             };
-            let name = name.trim_end_matches(".gguf").trim_end_matches(".GGUF").to_string();
-            let name = match shard_of(&format!("{name}.gguf")) {
-                Some((_, _, base)) => base.to_string(),
-                None => name,
-            };
+            let name = library_display_name(name);
             out.push(model_row(join_id(id, &file.path), name, size, shards));
         }
     });
+}
+
+pub(crate) fn library_display_name(name: &str) -> String {
+    let stem = name.trim_end_matches(".gguf").trim_end_matches(".GGUF");
+    match shard_of(&format!("{stem}.gguf")) {
+        Some((_, _, base)) => base.to_string(),
+        None => stem.to_string(),
+    }
 }
 
 fn model_row(id: String, name: String, size_bytes: u64, shards: u32) -> LibraryModel {

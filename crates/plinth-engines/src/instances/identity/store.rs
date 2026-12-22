@@ -200,6 +200,85 @@ fn check_files(
     Ok(())
 }
 
+// A matching CAS entry does not replace an approved in-place import. The
+// library resolver has just returned the named source. Require the same
+// registration and physical files captured and locked by this preparation.
+fn check_strata_reference(
+    store: &InstanceStore,
+    inst: &Instance,
+    p: &crate::contract::Prepared,
+    proof: Option<&ContentProof>,
+    source: &Path,
+) -> Result<(), String> {
+    use plinth_runtime::library::{import_sidecar, IMPORT_SIDECAR};
+
+    let lib = store.library();
+    let (folder, rel) = crate::manage::model_folder(lib, &inst.model.library_id);
+    let record = folder.join(IMPORT_SIDECAR);
+    if p.model.format != crate::contract::ModelFormat::Gguf
+        || p.model.files.len() != 1
+        || p.artifacts.get("strata/import-record") != Some(&record)
+        || folder.join(&rel).try_exists().map_err(detail)?
+        || source.canonicalize().map_err(detail)?
+            .starts_with(lib.root().canonicalize().map_err(detail)?)
+    {
+        return Err("the selected Strata file is not an unshadowed in-place import".into());
+    }
+    let proof = proof.ok_or("missing Strata import proof")?;
+    // check_prepared checks every model lock and stamp below. The import
+    // record is an additional input, including on the direct GGUF route.
+    if !proof.files.iter().any(|file| file.source == source) {
+        return Err("missing captured Strata source".into());
+    }
+    let captured = proof.files.iter().find(|file| file.source == record)
+        .ok_or("missing captured Strata import record")?;
+    captured.recheck(&record)?;
+    let side = import_sidecar(&folder).ok_or("missing Strata import record")?;
+    let mut rows = side.referenced.iter().filter(|r| r.path == rel);
+    let row = rows.next().ok_or("unregistered Strata source")?;
+    if side.schema != 1
+        || rows.next().is_some()
+        || row.absolute != source
+        || side.source_folder.join(&rel) != source
+        || row.size != inst.model.size_bytes
+        || Some(&row.sha256) != inst.model.sha256.as_ref()
+    {
+        return Err("the selected Strata import binding changed".into());
+    }
+    Ok(())
+}
+
+// A library-local name must still be a hard link to the resolved blob.
+fn publication_model(
+    store: &InstanceStore,
+    inst: &Instance,
+    prepared: &crate::contract::Prepared,
+    proof: Option<&ContentProof>,
+) -> Result<crate::instances::ModelIdentity, String> {
+    let mut model = resolve_model_identity(store.library(), &inst.model, &crate::adapter::NoProgress)
+        .map_err(|e| e.message)?;
+    if inst.engine.id == crate::EngineId::Strata
+        && model.source == crate::instances::IdentitySource::ContentStore
+        && prepared.model.first() != Some(&model.path)
+    {
+        let named = crate::manage::resolve_model(store.library(), &inst.model.library_id)
+            .map_err(|e| e.message)?;
+        if prepared.model.first() != Some(&named) {
+            return Err("the selected Strata library path changed".into());
+        }
+        if !named.starts_with(store.library().root()) {
+            check_strata_reference(store, inst, prepared, proof, &named)?;
+            model.source = crate::instances::IdentitySource::LibraryFile;
+        } else if plinth_runtime::filelock::identity_of(&named).map_err(detail)?
+            != plinth_runtime::filelock::identity_of(&model.path).map_err(detail)?
+        {
+            return Err("the selected Strata file no longer names the stored weights".into());
+        }
+        model.path = named;
+    }
+    Ok(model)
+}
+
 fn check_prepared(
     store: &InstanceStore,
     inst: &Instance,
@@ -257,8 +336,7 @@ fn check_prepared_fields(
     // Resolve through the registry's model policy, including content-store
     // blobs and in-place imports. Equal bytes in another library are not a
     // substitute for the selected row and its actual locked input.
-    let model = resolve_model_identity(store.library(), &inst.model, &crate::adapter::NoProgress)
-        .map_err(|e| e.message)?;
+    let model = publication_model(store, inst, p, proof)?;
     let first = p.model.files.first().ok_or("missing prepared model")?;
     // A library row can be a hard link to the CAS blob. Require the same
     // physical file, not just a matching digest at a different path.
@@ -284,6 +362,7 @@ fn check_prepared_fields(
         .model
         .files
         .iter()
+        .chain(p.artifacts.get("strata/import-record").filter(|_| build.id == crate::EngineId::Strata))
         .chain(&p.model.companions)
         .chain(o.draft_model.iter())
         .chain(o.ple_gguf.iter())
