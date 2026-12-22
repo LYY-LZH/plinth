@@ -1,12 +1,14 @@
 """Offline CLI tests for the local Pi author entry; synthetic files only."""
 
 from hashlib import sha256
+from importlib import import_module
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 TOOL = Path(__file__).with_name("pi_author.py")
 AUTHOR = Path(__file__).with_name("author.py")
@@ -67,6 +69,139 @@ class PiAuthor(unittest.TestCase):
 
             template = json.loads(cli(TOOL, "describe", cwd=cwd))
             self.assertEqual(template["package"], json.loads(cli(AUTHOR, "template")))
+            self.assertEqual(list(cwd.iterdir()), [])
+
+    def test_templates_lists_source_templates_formats_and_previews_directly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            listing = json.loads(cli(TOOL, "templates", cwd=cwd))
+            self.assertEqual((listing["action"], listing["writes_nothing"],
+                              listing["authorized"], listing["executed"]),
+                             ("templates", True, False, False))
+            self.assertLessEqual(len(json.dumps(
+                listing, ensure_ascii=False, separators=(",", ":")).encode("utf-8")),
+                16 * 1024)
+            template_source = json.loads(cli(AUTHOR, "template", cwd=cwd))
+            self.assertEqual(len(listing["templates"]), 1)
+            entry = listing["templates"][0]
+            self.assertEqual((entry["id"], entry["version"], entry["name"]),
+                             (template_source["id"], template_source["version"],
+                              template_source["name"]))
+            self.assertEqual(entry["declared_formats"],
+                             template_source["engine"]["formats"])
+            slots = [slot[1:-1] for slot in template_source["engine"]["args"][1::2]]
+            self.assertEqual(entry["profile_fields"],
+                             ["build"] + [key for key in slots if key != "loopback"] + ["format"])
+            self.assertEqual(entry["overrides"], {
+                "id": template_source["id"],
+                "version": template_source["version"],
+                "name": template_source["name"],
+                "executable": template_source["engine"]["executable"],
+                "args": template_source["engine"]["args"],
+                "formats": template_source["engine"]["formats"],
+            })
+            self.assertEqual(entry["formats"], listing["formats"])
+            self.assertTrue(listing["formats"])
+            root = TOOL.resolve().parents[2]
+            with patch.object(sys, "path", [str(root), *sys.path]):
+                module = import_module("tools.engine-package.pi_author")
+            self.assertEqual(listing["formats"], list(module.author.FORMATS))
+
+            # Every listed format and template overrides entry is directly
+            # usable by the existing preview action.
+            for fmt in listing["formats"]:
+                profile = {"build": "/synthetic/build",
+                           "model": "/synthetic/model.gguf", "port": 9300,
+                           "context": 2048, "gpu_layers": 0, "format": fmt}
+                self.assertEqual(set(profile), set(entry["profile_fields"]))
+                result = json.loads(cli(TOOL, "preview", data={
+                    "overrides": entry["overrides"], "profile": profile}, cwd=cwd))
+                self.assertEqual(result["action"], "preview")
+                self.assertEqual(result["preview"]["format"], fmt)
+                self.assertEqual(result["preview"]["declared"],
+                                 fmt in entry["declared_formats"])
+                self.assertEqual(result["package"]["id"], entry["id"])
+            self.assertEqual(list(cwd.iterdir()), [])
+
+            # The list is derived from the existing template/format source,
+            # not a second hardcoded list.
+            synthetic = json.loads(json.dumps(template_source))
+            synthetic["engine"]["formats"] = ["synthetic_fmt"]
+            with patch.object(module.author, "FORMATS",
+                              ("synthetic_fmt", "other_fmt")), \
+                    patch.object(module.author, "run", return_value=synthetic):
+                derived = module.templates({})
+            self.assertEqual(derived["formats"], ["synthetic_fmt", "other_fmt"])
+            self.assertEqual(derived["templates"][0]["declared_formats"],
+                             ["synthetic_fmt"])
+
+            for extra in ({"overrides": ADAPTER}, {"profile": PARAMS},
+                          {"private_profile": "PRIVATE"}, {"selected_file": "PRIVATE"},
+                          {"command": "PRIVATE"}):
+                cli(TOOL, "templates", data=extra, invalid=True, cwd=cwd)
+            cli(TOOL, "templates", data=b" " * (16 * 1024 + 1),
+                invalid=True, cwd=cwd)
+            self.assertEqual(list(cwd.iterdir()), [])
+
+    def test_changes_summarizes_public_differences_without_values(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            empty = json.loads(cli(TOOL, "changes", cwd=cwd))
+            self.assertEqual(empty, {
+                "writes_nothing": True, "authorized": False, "executed": False,
+                "action": "changes", "changed_fields": [],
+                "format_additions": [], "format_removals": [],
+            })
+            explicit = {
+                "id": "changed-id", "version": "2.3.4",
+                "name": "PRIVATE Changed", "executable": "bin/PRIVATE",
+                "args": ["-m", "{model}", "--port", "{port}"],
+                "formats": ["gguf", "sherpa_onnx"],
+            }
+            result = json.loads(cli(TOOL, "changes",
+                                    data={"overrides": explicit}, cwd=cwd))
+            self.assertEqual(set(result), {"writes_nothing", "authorized",
+                                          "executed", "action", "changed_fields",
+                                          "format_additions", "format_removals"})
+            self.assertEqual((result["action"], result["writes_nothing"],
+                              result["authorized"], result["executed"]),
+                             ("changes", True, False, False))
+            self.assertEqual(result["changed_fields"],
+                             ["id", "version", "name", "executable", "args", "formats"])
+            self.assertEqual(result["format_additions"], ["sherpa_onnx"])
+            self.assertEqual(result["format_removals"], ["strata_pack"])
+            response = json.dumps(result, ensure_ascii=False)
+            for private in ("PRIVATE", "changed-id", "2.3.4", "bin/PRIVATE",
+                            "PRIVATE Changed"):
+                self.assertNotIn(private, response)
+
+            formats_only = json.loads(cli(TOOL, "changes", data={
+                "overrides": {"formats": ["gguf", "sherpa_onnx"]}}, cwd=cwd))
+            self.assertEqual(formats_only["changed_fields"], ["formats"])
+            self.assertEqual(formats_only["format_additions"], ["sherpa_onnx"])
+            self.assertEqual(formats_only["format_removals"], ["strata_pack"])
+
+            for data in (
+                {"overrides": ADAPTER, "private_profile": "PRIVATE"},
+                {"overrides": ADAPTER, "selected_file": "PRIVATE"},
+                {"overrides": ADAPTER, "command": "PRIVATE"},
+                {"overrides": ADAPTER, "profile": PARAMS},
+                {"overrides": ADAPTER, "local": {"build": "PRIVATE"}},
+                {"overrides": {"name": "Valid", "private_profile": "PRIVATE"}},
+                {"overrides": {"name": "Valid", "command": "PRIVATE"}},
+            ):
+                cli(TOOL, "changes", data=data, invalid=True, cwd=cwd)
+            cli(TOOL, "changes", data=b" " * (16 * 1024 + 1),
+                invalid=True, cwd=cwd)
+            invalid_format = subprocess.run(
+                [sys.executable, "-I", "-B", str(TOOL), "changes"],
+                input=json.dumps({"overrides": {"formats": ["PRIVATE-FORMAT"]}}).encode(),
+                capture_output=True, cwd=cwd, check=False)
+            self.assertEqual(invalid_format.returncode, 2)
+            self.assertEqual(invalid_format.stdout, b"")
+            stderr = invalid_format.stderr.decode("utf-8")
+            self.assertEqual(stderr.splitlines(), ["invalid or duplicate PEC format"])
+            self.assertNotIn("PRIVATE", stderr)
             self.assertEqual(list(cwd.iterdir()), [])
 
     def test_pec_text_matches_author_and_desktop_input_bounds(self):
@@ -156,6 +291,123 @@ class PiAuthor(unittest.TestCase):
                     invalid=True, cwd=cwd)
             cli(TOOL, "export", data=b" " * (16 * 1024 + 1), invalid=True, cwd=cwd)
             self.assertEqual(list(cwd.iterdir()), [])
+
+    def test_cli_interop_changes_export_market_submit_fetch_browse_pec_verify(self):
+        root = TOOL.resolve().parents[2]
+        market = root / "scripts/plugin_market/private_catalog.py"
+        browse = root / "scripts/plugin_market/browse.py"
+        interop = {
+            "id": "cli-interop", "version": "2.4.6",
+            "name": "Synthetic CLI 互通", "executable": "bin/合成-cli",
+            "args": ["-m", "{model}", "--port", "{port}", "--bind", "{loopback}"],
+            "formats": ["gguf", "sherpa_onnx"],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cwd = directory / "cwd"
+            cwd.mkdir()
+            catalog_dir = directory / "private catalog"
+
+            def run(script, *args, data=b"", timeout=30):
+                return subprocess.run(
+                    [sys.executable, "-IBS", str(script), *map(str, args)],
+                    input=data, capture_output=True, timeout=timeout, cwd=cwd)
+
+            changes = json.loads(cli(TOOL, "changes",
+                                     data={"overrides": interop}, cwd=cwd))
+            self.assertEqual(changes["action"], "changes")
+            self.assertEqual(changes["changed_fields"],
+                             ["id", "version", "name", "executable", "args", "formats"])
+            self.assertEqual(changes["format_additions"], ["sherpa_onnx"])
+            self.assertEqual(changes["format_removals"], ["strata_pack"])
+            changes_text = json.dumps(changes, ensure_ascii=False)
+            for value in ("cli-interop", "2.4.6", "Synthetic CLI", "bin/", "PRIVATE"):
+                self.assertNotIn(value, changes_text)
+
+            exported = json.loads(cli(TOOL, "export",
+                                      data={"overrides": interop}, cwd=cwd))
+            raw = exported["text"].encode("utf-8")
+            self.assertEqual(exported["action"], "export")
+            self.assertEqual(exported["bytes"], len(raw))
+            self.assertLessEqual(len(raw), 16 * 1024)
+            self.assertFalse(raw.endswith(b"\n"))
+            package = json.loads(raw)
+            self.assertEqual(list(package), ["id", "version", "name", "kind",
+                                              "schemaVersion", "engine"])
+            self.assertEqual((package["id"], package["version"], package["name"]),
+                             (interop["id"], interop["version"], interop["name"]))
+            engine = package["engine"]
+            self.assertEqual((engine["engine_id"], engine["executable"],
+                              engine["args"], engine["formats"]),
+                             (interop["id"], interop["executable"],
+                              interop["args"], interop["formats"]))
+            for forbidden in ("local", "profile", "PRIVATE", str(directory)):
+                self.assertNotIn(forbidden, raw.decode("utf-8"))
+            self.assertEqual(list(cwd.iterdir()), [])
+
+            self.assertEqual(run(market, catalog_dir, "init").returncode, 0)
+            digest = sha256(raw).hexdigest()
+            submitted = run(market, catalog_dir, "submit", "alice", digest, data=raw)
+            self.assertEqual(submitted.returncode, 0, submitted.stderr)
+            share = json.loads(submitted.stdout)["share"]
+            self.assertEqual(share, "alice/cli-interop@2.4.6")
+            fetched_proc = run(market, catalog_dir, "fetch", share)
+            self.assertEqual(fetched_proc.returncode, 0, fetched_proc.stderr)
+            fetched = fetched_proc.stdout
+            self.assertEqual(fetched, raw)
+
+            browse_pec = run(browse, catalog_dir, "--pec", "--query", "cli-interop",
+                             data=b"1\n")
+            self.assertEqual(browse_pec.returncode, 0, browse_pec.stderr)
+            market_pec = browse_pec.stdout
+            self.assertIn(share.encode(), browse_pec.stderr)
+            self.assertFalse(market_pec.endswith(b"\n"))
+            self.assertLessEqual(len(market_pec), 16 * 1024)
+            self.assertEqual(list(json.loads(market_pec)),
+                             ["schema", "contract", "engine_id", "executable",
+                              "args", "formats"])
+            for forbidden in (str(directory), "PRIVATE", "local", "profile"):
+                self.assertNotIn(forbidden, market_pec.decode("utf-8"))
+            author_pec = cli(AUTHOR, "pec", data=fetched, cwd=cwd)
+            self.assertEqual(market_pec, author_pec)
+
+            verify_request = json.dumps({"package_text": fetched.decode("utf-8")},
+                                        ensure_ascii=False,
+                                        separators=(",", ":")).encode("utf-8")
+            verified = json.loads(cli(TOOL, "verify", data=verify_request, cwd=cwd))
+            self.assertEqual((verified["action"], verified["writes_nothing"],
+                              verified["authorized"], verified["executed"]),
+                             ("verify", True, False, False))
+            self.assertEqual(verified["text"].encode("utf-8"), market_pec)
+            self.assertEqual(verified["bytes"], len(market_pec))
+            self.assertEqual(list(json.loads(verified["text"])),
+                             ["schema", "contract", "engine_id", "executable",
+                              "args", "formats"])
+
+            # PEC must not be fed back as verify package_text.
+            pec_request = json.dumps({"package_text": market_pec.decode("utf-8")},
+                                     ensure_ascii=False,
+                                     separators=(",", ":")).encode("utf-8")
+            pec_misuse = subprocess.run(
+                [sys.executable, "-I", "-B", str(TOOL), "verify"],
+                input=pec_request, capture_output=True, cwd=cwd, check=False)
+            self.assertEqual(pec_misuse.returncode, 2)
+            self.assertEqual(pec_misuse.stdout, b"")
+            stderr = pec_misuse.stderr.decode("utf-8")
+            self.assertEqual(stderr.splitlines(), ["missing or unexpected fields"])
+            self.assertNotIn("PRIVATE", stderr)
+            self.assertNotIn("Traceback", stderr)
+
+            # Public package bytes are not a browse selection; selection stays
+            # a number/share line, and no export/received path is assumed.
+            raw_selection = run(browse, catalog_dir, "--pec", data=raw + b"\n")
+            self.assertNotEqual(raw_selection.returncode, 0)
+            self.assertEqual(raw_selection.stdout, b"")
+            self.assertIn(b"unavailable:", raw_selection.stderr)
+            self.assertNotIn(b"Traceback", raw_selection.stderr)
+            self.assertEqual(list(cwd.iterdir()), [])
+            self.assertEqual(sorted(entry.name for entry in directory.iterdir()),
+                             ["cwd", "private catalog"])
 
     def test_verify_public_package_text_returns_desktop_pec_and_rejects_untrusted(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -306,6 +558,49 @@ class PiAuthor(unittest.TestCase):
             self.assertEqual(list(profile.iterdir()), [])
             self.assertEqual(list(cwd.iterdir()), [])
             self.assertEqual(engine.read_bytes(), b"inert data")
+
+    def test_invalid_formats_rejected_without_echo_or_side_effects(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cwd = directory / "cwd"
+            cwd.mkdir()
+            keep = directory / "keep.txt"
+            keep.write_bytes(b"inert keep")
+            initial_files = {str(p.relative_to(directory)): p.read_bytes()
+                             for p in directory.rglob("*") if p.is_file()}
+            initial_dirs = sorted(str(p.relative_to(directory))
+                                  for p in directory.rglob("*") if p.is_dir())
+            cases = [
+                ("profile format",
+                 {"overrides": ADAPTER,
+                  "profile": dict(PARAMS, format="PRIVATE-FORMAT-PROFILE")},
+                 "unknown PEC format"),
+                ("override format",
+                 {"overrides": dict(ADAPTER, formats=["PRIVATE-FORMAT-OVERRIDE"]),
+                  "profile": PARAMS},
+                 "invalid or duplicate PEC format"),
+            ]
+            for label, request, expected in cases:
+                with self.subTest(label=label):
+                    result = subprocess.run(
+                        [sys.executable, "-I", "-B", str(TOOL), "preview"],
+                        input=json.dumps(request).encode(), capture_output=True,
+                        cwd=cwd, check=False)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertEqual(result.stdout, b"")
+                    stderr = result.stderr.decode("utf-8")
+                    self.assertEqual(stderr.splitlines(), [expected])
+                    self.assertNotIn("PRIVATE", stderr)
+                    self.assertEqual(list(cwd.iterdir()), [])
+                    self.assertEqual(keep.read_bytes(), b"inert keep")
+                    self.assertEqual(
+                        {str(p.relative_to(directory)): p.read_bytes()
+                         for p in directory.rglob("*") if p.is_file()},
+                        initial_files)
+                    self.assertEqual(
+                        sorted(str(p.relative_to(directory))
+                               for p in directory.rglob("*") if p.is_dir()),
+                        initial_dirs)
 
     def test_invalid_or_mismatched_requests_are_not_cancel(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -185,8 +185,32 @@ class BrowseTest(unittest.TestCase):
         other_digest = sha256(other_raw).hexdigest()
         newer = RAW.replace(b"1.0.0", b"2.0.0")
         newer_digest = sha256(newer).hexdigest()
+        basalt = json.loads(RAW)
+        basalt["id"] = "basalt-demo"
+        basalt["name"] = "Basalt Demo"
+        basalt["engine"] = dict(basalt["engine"], engine_id="basalt-demo",
+                                executable="bin/basalt", formats=["basalt_pack"])
+        basalt_raw = browser.author.encode(basalt)
+        basalt_digest = sha256(basalt_raw).hexdigest()
+        strata = json.loads(RAW)
+        strata["id"] = "strata-demo"
+        strata["name"] = "Strata Demo"
+        strata["engine"] = dict(strata["engine"], engine_id="strata-demo",
+                                executable="bin/strata", formats=["strata_pack"])
+        strata_raw = browser.author.encode(strata)
+        strata_digest = sha256(strata_raw).hexdigest()
+        empty_pkg = json.loads(RAW)
+        empty_pkg["id"] = "empty-demo"
+        empty_pkg["name"] = "Empty Demo"
+        empty_pkg["engine"] = dict(empty_pkg["engine"], engine_id="empty-demo",
+                                   executable="bin/empty", formats=[])
+        empty_raw = browser.author.encode(empty_pkg)
+        empty_digest = sha256(empty_raw).hexdigest()
         self.catalog("submit", "alice", other_digest, data=other_raw)
         self.catalog("submit", "alice", newer_digest, data=newer)
+        self.catalog("submit", "alice", basalt_digest, data=basalt_raw)
+        self.catalog("submit", "alice", strata_digest, data=strata_raw)
+        self.catalog("submit", "alice", empty_digest, data=empty_raw)
         before = self.snapshot()
 
         by_name = self.browse("--json", "--query", "firefly", data=b"2\n")
@@ -222,6 +246,177 @@ class BrowseTest(unittest.TestCase):
                          {"status": "cancelled", "binding_written": False})
         self.assertIn(b"(none)", empty.stderr)
         self.assertEqual(self.snapshot(), before)
+        self.assertEqual(list(self.profile.iterdir()), [])
+
+        by_gguf = self.browse("--json", "--format", "gguf", data=b"3" + bytes([10]))
+        self.assertEqual(by_gguf.returncode, 0, by_gguf.stderr)
+        self.assertIn(b"filter: declared format 'gguf'", by_gguf.stderr)
+        self.assertIn(b"declaration only", by_gguf.stderr)
+        self.assertIn(b"not rejected", by_gguf.stderr)
+        self.assertIn(b"1. alice/firefly-demo@1.0.0", by_gguf.stderr)
+        self.assertIn(b"2. alice/other-demo@1.0.0", by_gguf.stderr)
+        self.assertIn(b"3. alice/firefly-demo@2.0.0", by_gguf.stderr)
+        self.assertNotIn(b"basalt-demo", by_gguf.stderr)
+        self.assertNotIn(b"strata-demo", by_gguf.stderr)
+        self.assertNotIn(b"empty-demo", by_gguf.stderr)
+        gguf_view = json.loads(by_gguf.stdout)
+        self.assertEqual(gguf_view["selection"]["share"], "alice/firefly-demo@2.0.0")
+        self.assertEqual(gguf_view["preview"]["package"]["sha256"], newer_digest)
+        by_strata = self.browse("--json", "--format=strata_pack", data=b"4" + bytes([10]))
+        self.assertEqual(by_strata.returncode, 0, by_strata.stderr)
+        self.assertIn(b"filter: declared format 'strata_pack'", by_strata.stderr)
+        self.assertIn(b"4. alice/strata-demo@1.0.0", by_strata.stderr)
+        strata_view = json.loads(by_strata.stdout)
+        self.assertEqual(strata_view["selection"]["share"], "alice/strata-demo@1.0.0")
+        self.assertEqual(strata_view["preview"]["package"]["sha256"], strata_digest)
+        self.assertFalse(strata_view["preview"]["preview"]["declared"])
+        self.assertEqual(strata_view["preview"]["preview"]["support"], "unknown")
+        self.assertFalse(strata_view["preview"]["package"]["verified"])
+        combined = self.browse("--json", "--query", "demo", "--format", "basalt_pack",
+                               data=b"1" + bytes([10]))
+        self.assertEqual(combined.returncode, 0, combined.stderr)
+        self.assertIn(b"filter: 'demo'", combined.stderr)
+        self.assertIn(b"filter: declared format 'basalt_pack'", combined.stderr)
+        self.assertIn(b"1. alice/basalt-demo@1.0.0", combined.stderr)
+        self.assertNotIn(b"firefly-demo", combined.stderr)
+        combined_view = json.loads(combined.stdout)
+        self.assertEqual(combined_view["selection"]["share"], "alice/basalt-demo@1.0.0")
+        self.assertEqual(combined_view["preview"]["package"]["sha256"], basalt_digest)
+        self.assertTrue(combined_view["preview"]["preview"]["declared"])
+        self.assertEqual(combined_view["preview"]["preview"]["support"], "unknown")
+        self.assertFalse(combined_view["preview"]["package"]["verified"])
+        for options in (("--format", "strata_pack", "--query", "basalt"),
+                        ("--format", "unknown-format")):
+            with self.subTest(no_match=options):
+                nomatch = self.browse("--json", *options, data=bytes([10]))
+                self.assertEqual(nomatch.returncode, 0, nomatch.stderr)
+                self.assertEqual(json.loads(nomatch.stdout),
+                                 {"status": "cancelled", "binding_written": False})
+                self.assertIn(b"(none)", nomatch.stderr)
+                self.assertEqual(self.snapshot(), before)
+                self.assertEqual(list(self.profile.iterdir()), [])
+        pec_format = self.browse("--pec", "--format", "strata_pack", "--query", "strata",
+                                 data=("alice/strata-demo@1.0.0" + chr(10)).encode())
+        self.assertEqual(pec_format.returncode, 0, pec_format.stderr)
+        self.assertEqual(pec_format.stdout, self.author_pec(strata_raw))
+        self.assertEqual(set(json.loads(pec_format.stdout)),
+                         {"schema", "contract", "engine_id", "executable", "args", "formats"})
+        self.assertNotIn(str(self.root).encode(), pec_format.stdout)
+        self.assertFalse(pec_format.stdout.endswith(bytes([10])))
+        default_unknown = self.browse("--json", data=b"6" + bytes([10]))
+        self.assertEqual(default_unknown.returncode, 0, default_unknown.stderr)
+        unknown_view = json.loads(default_unknown.stdout)
+        self.assertEqual(unknown_view["selection"]["share"], "alice/empty-demo@1.0.0")
+        self.assertEqual(unknown_view["preview"]["package"]["sha256"], empty_digest)
+        self.assertFalse(unknown_view["preview"]["preview"]["declared"])
+        self.assertEqual(unknown_view["preview"]["preview"]["support"], "unknown")
+        self.assertFalse(unknown_view["preview"]["package"]["verified"])
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(list(self.profile.iterdir()), [])
+
+        page1 = self.browse("--json", "--page-size", "2", "--page", "1",
+                            data=b"2" + bytes([10]))
+        self.assertEqual(page1.returncode, 0, page1.stderr)
+        self.assertIn(b"page: 1/3 (packages 1-2 of 6)", page1.stderr)
+        self.assertIn(b"1. alice/firefly-demo@1.0.0", page1.stderr)
+        self.assertIn(b"2. alice/other-demo@1.0.0", page1.stderr)
+        self.assertNotIn(b"3. alice/firefly-demo@2.0.0", page1.stderr)
+        self.assertEqual(json.loads(page1.stdout)["selection"]["share"],
+                         "alice/other-demo@1.0.0")
+        page2 = self.browse("--json", "--page-size", "2", "--page", "2",
+                            data=b"4" + bytes([10]))
+        self.assertEqual(page2.returncode, 0, page2.stderr)
+        self.assertIn(b"page: 2/3 (packages 3-4 of 6)", page2.stderr)
+        self.assertIn(b"3. alice/firefly-demo@2.0.0", page2.stderr)
+        self.assertIn(b"4. alice/basalt-demo@1.0.0", page2.stderr)
+        self.assertEqual(json.loads(page2.stdout)["selection"]["share"],
+                         "alice/basalt-demo@1.0.0")
+        last_page = self.browse("--json", "--page-size=2", "--page=3",
+                                data=b"5" + bytes([10]))
+        self.assertEqual(last_page.returncode, 0, last_page.stderr)
+        self.assertIn(b"page: 3/3 (packages 5-6 of 6)", last_page.stderr)
+        self.assertIn(b"5. alice/strata-demo@1.0.0", last_page.stderr)
+        self.assertIn(b"6. alice/empty-demo@1.0.0", last_page.stderr)
+        self.assertEqual(json.loads(last_page.stdout)["selection"]["share"],
+                         "alice/strata-demo@1.0.0")
+        for options, expected_text in ((
+                ("--page-size", "2", "--page", "4"), b"page 4 is outside 1-3"),
+                (("--page-size", "0", "--page", "1"),
+                 b"page size must be a positive integer"),
+                (("--page", "2"), b"--page requires --page-size")):
+            with self.subTest(pagination_error=options):
+                failed_page = self.browse("--json", *options, data=b"1" + bytes([10]))
+                self.assertEqual(failed_page.returncode, 1)
+                self.assertEqual(failed_page.stdout, b"")
+                self.assertIn(expected_text, failed_page.stderr)
+                self.assertEqual(self.snapshot(), before)
+                self.assertEqual(list(self.profile.iterdir()), [])
+        wrong_number = self.browse("--json", "--page-size", "2", "--page", "1",
+                                   data=b"3" + bytes([10]))
+        self.assertEqual(wrong_number.returncode, 1)
+        self.assertEqual(wrong_number.stdout, b"")
+        self.assertIn(b"package number is not in the available list", wrong_number.stderr)
+        wrong_share = self.browse("--json", "--page-size", "2", "--page", "1",
+                                  data=b"alice/basalt-demo@1.0.0" + bytes([10]))
+        self.assertEqual(wrong_share.returncode, 1)
+        self.assertEqual(wrong_share.stdout, b"")
+        self.assertIn(b"package is unknown or unavailable", wrong_share.stderr)
+        filtered_page = self.browse("--json", "--query", "alice", "--format", "gguf",
+                                    "--page-size", "2", "--page", "2",
+                                    data=b"3" + bytes([10]))
+        self.assertEqual(filtered_page.returncode, 0, filtered_page.stderr)
+        self.assertIn(b"filter: 'alice'", filtered_page.stderr)
+        self.assertIn(b"filter: declared format 'gguf'", filtered_page.stderr)
+        self.assertIn(b"page: 2/2 (packages 3-3 of 3)", filtered_page.stderr)
+        filtered_view = json.loads(filtered_page.stdout)
+        self.assertEqual(filtered_view["selection"]["share"],
+                         "alice/firefly-demo@2.0.0")
+        self.assertEqual(filtered_view["preview"]["package"]["sha256"], newer_digest)
+        pec_page = self.browse("--pec", "--format", "gguf", "--page-size", "2",
+                               "--page", "2", data=b"3" + bytes([10]))
+        self.assertEqual(pec_page.returncode, 0, pec_page.stderr)
+        self.assertEqual(pec_page.stdout, self.author_pec(newer))
+        self.assertEqual(set(json.loads(pec_page.stdout)),
+                         {"schema", "contract", "engine_id", "executable", "args", "formats"})
+        self.assertNotIn(str(self.root).encode(), pec_page.stdout)
+        self.assertFalse(pec_page.stdout.endswith(bytes([10])))
+        compare_page = self.browse("--json", "--page-size", "2", "--page", "2",
+                                   "--compare-old", SHARE,
+                                   data=b"3" + bytes([10]))
+        self.assertEqual(compare_page.returncode, 0, compare_page.stderr)
+        compare_view = json.loads(compare_page.stdout)
+        self.assertEqual(compare_view["status"], "compared")
+        self.assertEqual(compare_view["change"], "different-version")
+        self.assertEqual(compare_view["old"]["share"], SHARE)
+        self.assertEqual(compare_view["new"]["version"], "2.0.0")
+        self.assertEqual((compare_view["old"]["source"], compare_view["new"]["source"]),
+                         ("catalog", "catalog"))
+        self.assertNotIn("confirmation", compare_view)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(list(self.profile.iterdir()), [])
+
+        proc = self.start_browse("--json", "--page-size", "2", "--page", "3")
+        self.assertIn(b"Available packages:", proc.stderr.readline())
+        self.catalog("withdraw", "alice", "alice/empty-demo@1.0.0")
+        changed_page = self.snapshot()
+        rc, stdout, stderr = self.finish_browse(proc, b"6" + bytes([10]))
+        self.assertEqual(rc, 1)
+        self.assertEqual(stdout, b"")
+        self.assertIn(b"selection was withdrawn since it was listed; refresh and choose again",
+                      stderr)
+        self.assertEqual(self.snapshot(), changed_page)
+        self.assertEqual(list(self.profile.iterdir()), [])
+
+        proc = self.start_browse("--json", "--format", "strata_pack")
+        self.assertIn(b"Available packages:", proc.stderr.readline())
+        self.catalog("withdraw", "alice", "alice/strata-demo@1.0.0")
+        changed_format = self.snapshot()
+        rc, stdout, stderr = self.finish_browse(proc, b"4" + bytes([10]))
+        self.assertEqual(rc, 1)
+        self.assertEqual(stdout, b"")
+        self.assertIn(b"selection was withdrawn since it was listed; refresh and choose again",
+                      stderr)
+        self.assertEqual(self.snapshot(), changed_format)
         self.assertEqual(list(self.profile.iterdir()), [])
 
         proc = self.start_browse("--json", "--query", "firefly")
@@ -317,7 +512,234 @@ class BrowseTest(unittest.TestCase):
         self.assertNotIn(str(self.profile), output)
         self.assertNotIn(SECRET.decode(), output)
         self.assertNotIn("confirmation", output)
+        self.assertNotIn("Format declarations", output)
+        self.assertNotIn("format_diff", view)
         self.assertEqual(self.snapshot(), before)
+        self.assertEqual(list(self.profile.iterdir()), [])
+
+        # Optional explicit format declaration diff; default text/JSON stay unchanged.
+        diffed = self.browse_compare_only(
+            "--json", "--compare-old", SHARE, "--format-diff",
+            data=b"alice/firefly-demo@2.0.0\n")
+        self.assertEqual(diffed.returncode, 0, diffed.stderr)
+        diffed_view = json.loads(diffed.stdout)
+        for key, value in view.items():
+            self.assertEqual(diffed_view[key], value)
+        self.assertEqual(diffed_view["format_diff"], {
+            "direction": "old->new",
+            "old_share": SHARE,
+            "new_share": "alice/firefly-demo@2.0.0",
+            "old_formats": ["gguf", "strata_pack"],
+            "new_formats": ["gguf"],
+            "added": [],
+            "removed": ["strata_pack"],
+            "changed": True,
+            "old_unknown": False,
+            "new_unknown": False,
+            "declaration_only": True,
+            "runtime_tested": False,
+            "unlisted_unknown": True,
+        })
+        self.assertNotIn(str(self.root).encode(), diffed.stdout)
+        self.assertNotIn(SECRET, diffed.stdout)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(list(self.profile.iterdir()), [])
+
+        reverse = self.browse_compare_only(
+            "--json", "--compare-old", "alice/firefly-demo@2.0.0", "--format-diff",
+            data=b"1\n")
+        self.assertEqual(reverse.returncode, 0, reverse.stderr)
+        reverse_view = json.loads(reverse.stdout)
+        self.assertEqual((reverse_view["old"]["share"], reverse_view["new"]["share"]),
+                         ("alice/firefly-demo@2.0.0", SHARE))
+        self.assertEqual(reverse_view["format_diff"], {
+            "direction": "old->new",
+            "old_share": "alice/firefly-demo@2.0.0",
+            "new_share": SHARE,
+            "old_formats": ["gguf"],
+            "new_formats": ["gguf", "strata_pack"],
+            "added": ["strata_pack"],
+            "removed": [],
+            "changed": True,
+            "old_unknown": False,
+            "new_unknown": False,
+            "declaration_only": True,
+            "runtime_tested": False,
+            "unlisted_unknown": True,
+        })
+        self.assertEqual(self.snapshot(), before)
+
+        unchanged = self.browse_compare_only(
+            "--json", "--compare-old", SHARE, "--format-diff", data=b"1\n")
+        self.assertEqual(unchanged.returncode, 0, unchanged.stderr)
+        unchanged_view = json.loads(unchanged.stdout)
+        self.assertEqual(unchanged_view["change"], "same-package")
+        unchanged_diff = unchanged_view["format_diff"]
+        self.assertEqual((unchanged_diff["old_share"], unchanged_diff["new_share"]),
+                         (SHARE, SHARE))
+        self.assertEqual(unchanged_diff["old_formats"], ["gguf", "strata_pack"])
+        self.assertEqual(unchanged_diff["new_formats"], ["gguf", "strata_pack"])
+        self.assertEqual((unchanged_diff["added"], unchanged_diff["removed"]), ([], []))
+        self.assertFalse(unchanged_diff["changed"])
+        self.assertFalse(unchanged_diff["old_unknown"])
+        self.assertFalse(unchanged_diff["new_unknown"])
+        self.assertEqual(self.snapshot(), before)
+
+        text_diff = self.browse_compare_only(
+            "--compare-old", SHARE, "--format-diff",
+            data=b"alice/firefly-demo@2.0.0\n")
+        self.assertEqual(text_diff.returncode, 0, text_diff.stderr)
+        text_diff_out = text_diff.stdout.decode()
+        for label in (
+                "Format declarations (old -> new; declaration only, not runtime-tested):",
+                f"  old ({SHARE}): ['gguf', 'strata_pack'] "
+                "(empty declaration unknown: no)",
+                "  new (alice/firefly-demo@2.0.0): ['gguf'] "
+                "(empty declaration unknown: no)",
+                "  added: []",
+                "  removed: ['strata_pack']",
+                "  changed: yes",
+                "unlisted or empty declarations remain unknown",
+                "declarations do not prove runtime support"):
+            self.assertIn(label, text_diff_out)
+        self.assertNotIn(str(self.root), text_diff_out)
+        self.assertNotIn(SECRET.decode(), text_diff_out)
+        self.assertNotIn("confirmation", text_diff_out)
+        self.assertEqual(self.snapshot(), before)
+
+        requires = self.browse_compare_only("--json", "--format-diff", data=b"1\n")
+        self.assertEqual(requires.returncode, 1)
+        self.assertEqual(requires.stdout, b"")
+        self.assertIn(b"--format-diff requires --compare-old", requires.stderr)
+        cancel_diff = self.browse_compare_only(
+            "--json", "--compare-old", SHARE, "--format-diff", data=b"\n")
+        self.assertEqual(cancel_diff.returncode, 0, cancel_diff.stderr)
+        self.assertEqual(json.loads(cancel_diff.stdout),
+                         {"status": "cancelled", "binding_written": False})
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(list(self.profile.iterdir()), [])
+
+        # Optional read-only version list for the selected same-author/same-id entry.
+        withdrawn = RAW.replace(b"1.0.0", b"3.0.0")
+        self.catalog("submit", "alice", sha256(withdrawn).hexdigest(), data=withdrawn)
+        self.catalog("withdraw", "alice", "alice/firefly-demo@3.0.0")
+        bob = json.loads(RAW)
+        bob["id"] = "bob-firefly"
+        bob["name"] = "Firefly Demo"
+        bob["engine"] = dict(bob["engine"], engine_id="bob-firefly")
+        bob_raw = browser.author.encode(bob)
+        self.catalog("submit", "bob", sha256(bob_raw).hexdigest(), data=bob_raw)
+        extra = json.loads(RAW)
+        extra["id"] = "firefly-extra"
+        extra["name"] = "Firefly Demo"
+        extra["engine"] = dict(extra["engine"], engine_id="firefly-extra")
+        extra_raw = browser.author.encode(extra)
+        self.catalog("submit", "alice", sha256(extra_raw).hexdigest(), data=extra_raw)
+        versions_before = self.snapshot()
+
+        bob_listed = self.browse_compare_only(
+            "--json", "--versions", "--query", "firefly", "--page-size", "1",
+            "--page", "3", data=b"3\n")
+        self.assertEqual(bob_listed.returncode, 0, bob_listed.stderr)
+        bob_view = json.loads(bob_listed.stdout)
+        self.assertEqual(bob_view["selection"]["share"], "bob/bob-firefly@1.0.0")
+        self.assertEqual([item["share"] for item in bob_view["versions"]],
+                         ["bob/bob-firefly@1.0.0"])
+        self.assertEqual([item["version"] for item in bob_view["versions"]], ["1.0.0"])
+        self.assertNotIn(b"alice/", bob_listed.stdout)
+        self.assertEqual(self.snapshot(), versions_before)
+
+        alice_listed = self.browse_compare_only("--json", "--versions", data=b"2\n")
+        self.assertEqual(alice_listed.returncode, 0, alice_listed.stderr)
+        alice_view = json.loads(alice_listed.stdout)
+        self.assertEqual(set(alice_view),
+                         {"status", "selection", "versions", "binding_written"})
+        self.assertEqual(alice_view["status"], "versions")
+        self.assertEqual(alice_view["selection"], {
+            "share": "alice/firefly-demo@2.0.0", "author": "alice",
+            "id": "firefly-demo", "name": "Firefly Demo", "version": "2.0.0"})
+        self.assertEqual([item["share"] for item in alice_view["versions"]],
+                         ["alice/firefly-demo@1.0.0", "alice/firefly-demo@2.0.0"])
+        self.assertEqual([item["version"] for item in alice_view["versions"]],
+                         ["1.0.0", "2.0.0"])
+        for item in alice_view["versions"]:
+            self.assertEqual((item["author"], item["id"], item["name"],
+                              item["withdrawn"]),
+                             ("alice", "firefly-demo", "Firefly Demo", False))
+        self.assertFalse(alice_view["binding_written"])
+        for absent in ("bob-firefly", "firefly-extra", "3.0.0", "confirmation",
+                       str(self.root), str(self.profile), SECRET.decode()):
+            self.assertNotIn(absent, alice_listed.stdout.decode())
+        self.assertEqual(self.snapshot(), versions_before)
+        self.assertEqual(list(self.profile.iterdir()), [])
+
+        plain = self.browse_compare_only("--versions", data=b"2\n")
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        plain_out = plain.stdout.decode()
+        plain_listing = plain_out.split(
+            "Select a package number or share (blank line cancels): ", 1)[1]
+        for label in ("Selected: alice/firefly-demo@2.0.0 (Firefly Demo)",
+                      "Active versions with the same author and plugin id",
+                      "version 1.0.0: alice/firefly-demo@1.0.0",
+                      "version 2.0.0: alice/firefly-demo@2.0.0",
+                      "Listing only:",
+                      "no binding, comparison or consent token was written"):
+            self.assertIn(label, plain_listing)
+        for absent in ("bob-firefly", "firefly-extra", "3.0.0", "Old:", "New:",
+                       "confirmation"):
+            self.assertNotIn(absent, plain_listing)
+        for absent in (str(self.root), SECRET.decode()):
+            self.assertNotIn(absent, plain_out)
+        self.assertEqual(self.snapshot(), versions_before)
+
+        full = self.browse("--json", "--versions", data=b"2\n")
+        self.assertEqual(full.returncode, 0, full.stderr)
+        self.assertEqual(json.loads(full.stdout), alice_view)
+        self.assertEqual(self.snapshot(), versions_before)
+        self.assertEqual(list(self.profile.iterdir()), [])
+
+        cancel_versions = self.browse_compare_only("--json", "--versions", data=b"\n")
+        self.assertEqual(cancel_versions.returncode, 0, cancel_versions.stderr)
+        self.assertEqual(json.loads(cancel_versions.stdout),
+                         {"status": "cancelled", "binding_written": False})
+        self.assertEqual(self.snapshot(), versions_before)
+        self.assertEqual(list(self.profile.iterdir()), [])
+
+        pec_conflict = self.browse_compare_only("--pec", "--versions", data=b"1\n")
+        self.assertEqual(pec_conflict.returncode, 1)
+        self.assertEqual(pec_conflict.stdout, b"")
+        self.assertIn(b"choose --versions or --pec, not both", pec_conflict.stderr)
+        compare_conflict = self.browse_compare_only(
+            "--json", "--versions", "--compare-old", SHARE, data=b"2\n")
+        self.assertEqual(compare_conflict.returncode, 1)
+        self.assertEqual(compare_conflict.stdout, b"")
+        self.assertIn(b"choose --versions or --compare-old, not both", compare_conflict.stderr)
+        self.assertEqual(self.snapshot(), versions_before)
+
+        proc = self.start_browse("--json", "--versions")
+        self.assertIn(b"Available packages:", proc.stderr.readline())
+        self.catalog("withdraw", "alice", SHARE)
+        after_v1_withdraw = self.snapshot()
+        rc, stdout, stderr = self.finish_browse(proc, b"2\n")
+        self.assertEqual(rc, 0, stderr)
+        after_withdraw_view = json.loads(stdout)
+        self.assertEqual(after_withdraw_view["selection"]["share"],
+                         "alice/firefly-demo@2.0.0")
+        self.assertEqual([item["share"] for item in after_withdraw_view["versions"]],
+                         ["alice/firefly-demo@2.0.0"])
+        self.assertEqual(self.snapshot(), after_v1_withdraw)
+        self.assertEqual(list(self.profile.iterdir()), [])
+
+        proc = self.start_browse("--json", "--versions")
+        self.assertIn(b"Available packages:", proc.stderr.readline())
+        self.catalog("withdraw", "alice", "alice/firefly-demo@2.0.0")
+        after_v2_withdraw = self.snapshot()
+        rc, stdout, stderr = self.finish_browse(proc, b"1\n")
+        self.assertEqual(rc, 1)
+        self.assertEqual(stdout, b"")
+        self.assertIn(b"selection was withdrawn since it was listed; refresh and choose again",
+                      stderr)
+        self.assertEqual(self.snapshot(), after_v2_withdraw)
         self.assertEqual(list(self.profile.iterdir()), [])
 
     def test_browse_compare_old_withdrawn_cross_package_and_unknown_policy(self):
@@ -351,6 +773,19 @@ class BrowseTest(unittest.TestCase):
             "executable": {"old": "bin/firefly", "new": "bin/firefly-v2"},
             "formats": {"old": ["gguf", "strata_pack"], "new": ["gguf"]},
         })
+        cross_diff = self.browse_compare_only(
+            "--json", "--compare-old", "alice/other-demo@1.0.0", "--format-diff",
+            data=b"alice/firefly-demo@2.0.0\n")
+        self.assertEqual(cross_diff.returncode, 0, cross_diff.stderr)
+        cross_diff_view = json.loads(cross_diff.stdout)
+        cross_format = cross_diff_view["format_diff"]
+        self.assertEqual((cross_format["old_share"], cross_format["new_share"]),
+                         ("alice/other-demo@1.0.0", "alice/firefly-demo@2.0.0"))
+        self.assertEqual(cross_format["old_formats"], ["gguf", "strata_pack"])
+        self.assertEqual(cross_format["new_formats"], ["gguf"])
+        self.assertEqual((cross_format["added"], cross_format["removed"]),
+                         ([], ["strata_pack"]))
+        self.assertTrue(cross_format["changed"])
         self.assertEqual(self.snapshot(), before)
         self.assertEqual(list(self.profile.iterdir()), [])
 
@@ -368,6 +803,21 @@ class BrowseTest(unittest.TestCase):
             "executable": {"old": "bin/firefly", "new": "bin/firefly-v2"},
             "formats": {"old": ["gguf", "strata_pack"], "new": ["gguf"]},
         })
+        withdrawn_diff = self.browse_compare_only(
+            "--json", "--compare-old", SHARE, "--format-diff",
+            data=b"alice/firefly-demo@2.0.0\n")
+        self.assertEqual(withdrawn_diff.returncode, 0, withdrawn_diff.stderr)
+        withdrawn_diff_view = json.loads(withdrawn_diff.stdout)
+        self.assertTrue(withdrawn_diff_view["old"]["withdrawn"])
+        withdrawn_format = withdrawn_diff_view["format_diff"]
+        self.assertEqual((withdrawn_format["old_share"], withdrawn_format["new_share"]),
+                         (SHARE, "alice/firefly-demo@2.0.0"))
+        self.assertEqual((withdrawn_format["old_formats"],
+                          withdrawn_format["new_formats"]),
+                         (["gguf", "strata_pack"], ["gguf"]))
+        self.assertEqual((withdrawn_format["added"], withdrawn_format["removed"]),
+                         ([], ["strata_pack"]))
+        self.assertTrue(withdrawn_format["changed"])
         self.assertEqual(self.snapshot(), after_withdraw)
         self.assertEqual(list(self.profile.iterdir()), [])
 
@@ -382,6 +832,60 @@ class BrowseTest(unittest.TestCase):
         self.assertIn(b"unavailable:", unknown.stderr)
         self.assertIn(b"unknown old share", unknown.stderr)
         self.assertEqual(self.snapshot(), after_withdraw)
+        self.assertEqual(list(self.profile.iterdir()), [])
+
+        empty = json.loads(RAW)
+        empty["id"] = "empty-decl"
+        empty["name"] = "Empty Decl"
+        empty["engine"] = dict(empty["engine"], engine_id="empty-decl",
+                               executable="bin/firefly-empty", formats=[])
+        empty_raw = browser.author.encode(empty)
+        self.catalog("submit", "alice", sha256(empty_raw).hexdigest(), data=empty_raw)
+        bob = json.loads(RAW)
+        bob["id"] = "bob-demo"
+        bob["name"] = "Firefly Demo"
+        bob["engine"] = dict(bob["engine"], engine_id="bob-demo",
+                             executable="bin/firefly-bob", formats=["basalt_pack"])
+        bob_raw = browser.author.encode(bob)
+        self.catalog("submit", "bob", sha256(bob_raw).hexdigest(), data=bob_raw)
+        diff_before = self.snapshot()
+
+        empty_diff = self.browse_compare_only(
+            "--json", "--compare-old", "alice/empty-decl@1.0.0", "--format-diff",
+            data=b"alice/firefly-demo@2.0.0\n")
+        self.assertEqual(empty_diff.returncode, 0, empty_diff.stderr)
+        empty_diff_view = json.loads(empty_diff.stdout)
+        empty_format = empty_diff_view["format_diff"]
+        self.assertEqual((empty_format["old_share"], empty_format["new_share"]),
+                         ("alice/empty-decl@1.0.0", "alice/firefly-demo@2.0.0"))
+        self.assertEqual((empty_format["old_formats"], empty_format["new_formats"]),
+                         ([], ["gguf"]))
+        self.assertEqual((empty_format["added"], empty_format["removed"]),
+                         (["gguf"], []))
+        self.assertTrue(empty_format["changed"])
+        self.assertTrue(empty_format["old_unknown"])
+        self.assertFalse(empty_format["new_unknown"])
+        self.assertTrue(empty_format["declaration_only"])
+        self.assertFalse(empty_format["runtime_tested"])
+        self.assertEqual(self.snapshot(), diff_before)
+
+        bob_diff = self.browse_compare_only(
+            "--json", "--compare-old", "bob/bob-demo@1.0.0", "--format-diff",
+            data=b"alice/firefly-demo@2.0.0\n")
+        self.assertEqual(bob_diff.returncode, 0, bob_diff.stderr)
+        bob_diff_view = json.loads(bob_diff.stdout)
+        bob_format = bob_diff_view["format_diff"]
+        self.assertEqual(bob_diff_view["change"], "different-id")
+        self.assertEqual((bob_format["old_share"], bob_format["new_share"]),
+                         ("bob/bob-demo@1.0.0", "alice/firefly-demo@2.0.0"))
+        self.assertEqual((bob_format["old_formats"], bob_format["new_formats"]),
+                         (["basalt_pack"], ["gguf"]))
+        self.assertEqual((bob_format["added"], bob_format["removed"]),
+                         (["gguf"], ["basalt_pack"]))
+        self.assertTrue(bob_format["changed"])
+        self.assertFalse(bob_format["old_unknown"])
+        self.assertFalse(bob_format["new_unknown"])
+        self.assertEqual(self.snapshot(), diff_before)
         self.assertEqual(list(self.profile.iterdir()), [])
 
     def test_browse_compare_old_rejects_changed_old_and_option_conflicts(self):

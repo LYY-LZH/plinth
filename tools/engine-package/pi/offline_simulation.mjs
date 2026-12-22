@@ -36,12 +36,13 @@ assert.equal(tool.parameters.additionalProperties, false);
 assert.ok(!("private_profile" in tool.parameters.properties));
 assert.ok(!("selected_file" in tool.parameters.properties));
 assert.deepEqual(tool.parameters.properties.action.enum,
-  ["describe", "preview", "pec", "export", "verify", "cancel"]);
-assert.deepEqual(tool.parameters.properties.overrides.properties.formats.items.enum,
-  ["gguf", "strata_pack", "basalt_pack", "sherpa_onnx"]);
+  ["describe", "templates", "changes", "preview", "pec", "export", "verify", "cancel"]);
+assert.equal(tool.parameters.properties.overrides.properties.formats.items.enum, undefined);
+assert.equal(tool.parameters.properties.profile.properties.format.enum, undefined);
 assert.equal(tool.parameters.properties.overrides.additionalProperties, false);
 assert.equal(tool.parameters.properties.profile.additionalProperties, false);
 const source = readFileSync(new URL("./plinth-author-extension.js", import.meta.url), "utf8");
+assert.ok(!/gguf|strata_pack|basalt_pack|sherpa_onnx/.test(source));
 assert.ok(!/shell:\s*true/.test(source));
 assert.ok(!/(?:exec|execFile|execFileSync|execSync|fork)\s*\(/.test(source));
 assert.ok(/spawn\(PYTHON, \["-IBS", AUTHOR, action\]/.test(source));
@@ -80,6 +81,86 @@ try {
     dir: readdirSync(sentinelDir).sort(),
     bytes: readFileSync(sentinel, "utf8"),
   };
+
+  const templatesResult = await tool.execute("templates-1", { action: "templates" });
+  assert.equal(templatesResult.isError, undefined);
+  assert.equal(templatesResult.content.length, 1);
+  assert.equal(templatesResult.content[0].type, "text");
+  const listed = JSON.parse(templatesResult.content[0].text);
+  assert.deepEqual(templatesResult.details, listed);
+  assert.equal(listed.action, "templates");
+  assert.equal(listed.writes_nothing, true);
+  assert.equal(listed.authorized, false);
+  assert.equal(listed.executed, false);
+  assert.ok(Array.isArray(listed.templates) && listed.templates.length >= 1);
+  assert.ok(Array.isArray(listed.formats) && listed.formats.length >= 1);
+  for (const entry of listed.templates) {
+    assert.deepEqual(entry.formats, listed.formats);
+    assert.ok(Array.isArray(entry.profile_fields) && entry.profile_fields.length > 0);
+    for (const format of listed.formats) {
+      const listedProfile = {
+        build: "/synthetic/build", model: "/synthetic/model.gguf",
+        port: 9300, context: 2048, gpu_layers: 0, format,
+      };
+      assert.deepEqual(Object.keys(listedProfile).sort(),
+        [...entry.profile_fields].sort(), "listed profile fields must be usable");
+      const previewedListed = parseSuccess(await tool.execute(
+        `templates-preview-${format}`,
+        { action: "preview", overrides: entry.overrides, profile: listedProfile }));
+      assert.equal(previewedListed.action, "preview");
+      assert.equal(previewedListed.preview.format, format);
+      assert.equal(previewedListed.preview.declared,
+        entry.declared_formats.includes(format));
+    }
+  }
+  console.log("templates:", JSON.stringify({
+    action: listed.action, templates: listed.templates.length,
+    formats: listed.formats, preview_formats_usable: true,
+  }));
+
+  const changesEmptyResult = await tool.execute(
+    "changes-empty", { action: "changes" });
+  assert.equal(changesEmptyResult.isError, undefined);
+  assert.equal(changesEmptyResult.content.length, 1);
+  assert.equal(changesEmptyResult.content[0].type, "text");
+  const changesEmpty = JSON.parse(changesEmptyResult.content[0].text);
+  assert.deepEqual(changesEmptyResult.details, changesEmpty);
+  assert.equal(changesEmpty.action, "changes");
+  assert.equal(changesEmpty.writes_nothing, true);
+  assert.equal(changesEmpty.authorized, false);
+  assert.equal(changesEmpty.executed, false);
+  assert.deepEqual(changesEmpty.changed_fields, []);
+  assert.deepEqual(changesEmpty.format_additions, []);
+  assert.deepEqual(changesEmpty.format_removals, []);
+
+  const changesResult = await tool.execute("changes-1", {
+    action: "changes",
+    overrides: { ...adapter, name: "PRIVATE Changes",
+      formats: ["gguf", "sherpa_onnx"] },
+  });
+  assert.equal(changesResult.isError, undefined);
+  assert.equal(changesResult.content.length, 1);
+  assert.equal(changesResult.content[0].type, "text");
+  const changes = JSON.parse(changesResult.content[0].text);
+  assert.deepEqual(changesResult.details, changes);
+  assert.equal(changes.action, "changes");
+  assert.equal(changes.writes_nothing, true);
+  assert.equal(changes.authorized, false);
+  assert.equal(changes.executed, false);
+  assert.deepEqual(changes.changed_fields,
+    ["id", "version", "name", "executable", "args", "formats"]);
+  assert.deepEqual(changes.format_additions, ["sherpa_onnx"]);
+  assert.deepEqual(changes.format_removals, ["strata_pack"]);
+  const changesJson = JSON.stringify(changesResult);
+  for (const value of ["PRIVATE", "synthetic-adapter", "bin/synthetic-adapter",
+    "Synthetic Adapter"]) {
+    assert.ok(!changesJson.includes(value), `changes echoed value: ${value}`);
+  }
+  console.log("changes:", JSON.stringify({
+    action: changes.action, changed_fields: changes.changed_fields,
+    format_additions: changes.format_additions,
+    format_removals: changes.format_removals, no_values: true,
+  }));
 
   const described = parseSuccess(await tool.execute(
     "describe-1", { action: "describe", overrides: adapter }));
@@ -199,6 +280,15 @@ try {
 
   const rejected = [
     ["unknown action", { action: "import" }, "unknown action"],
+    ["templates override", {
+      action: "templates", overrides: adapter,
+    }, "unexpected field"],
+    ["templates private", {
+      action: "templates", private_profile: sentinelDir, selected_file: sentinel,
+    }, "unexpected field"],
+    ["templates command", {
+      action: "templates", command: "PRIVATE",
+    }, "unexpected field"],
     ["private profile", {
       action: "preview", overrides: adapter, profile,
       private_profile: sentinelDir, selected_file: sentinel,
@@ -223,6 +313,27 @@ try {
       action: "preview", overrides: adapter,
       profile: { ...profile, env: { PATH: sentinelDir } },
     }, "unexpected field"],
+    ["changes private", {
+      action: "changes", overrides: adapter,
+      private_profile: sentinelDir, selected_file: sentinel,
+    }, "unexpected field"],
+    ["changes command", {
+      action: "changes", overrides: adapter, command: "PRIVATE",
+    }, "unexpected field"],
+    ["changes format", {
+      action: "changes", overrides: { ...adapter, formats: ["PRIVATE-FORMAT"] },
+    }, "local author tool refused the request"],
+    ["changes oversized", {
+      action: "changes", overrides: { ...adapter, name: "x".repeat(17 * 1024) },
+    }, "request exceeds 16 KiB"],
+    ["profile format", {
+      action: "preview", overrides: adapter,
+      profile: { ...profile, format: "PRIVATE-FORMAT-PROFILE" },
+    }, "local author tool refused the request"],
+    ["override format", {
+      action: "preview", overrides: { ...adapter, formats: ["PRIVATE-FORMAT-OVERRIDE"] },
+      profile,
+    }, "local author tool refused the request"],
     ["pec profile", {
       action: "pec", overrides: adapter, profile,
     }, "unexpected field"],
@@ -273,7 +384,7 @@ try {
     const result = await tool.execute(name, params);
     assert.equal(result.isError, true, name);
     assert.equal(result.details.error, expected, name);
-    assert.ok(!result.content[0].text.includes("PRIVATE"), name);
+    assert.ok(!JSON.stringify(result).includes("PRIVATE"), name);
   }
 
   const refused = await tool.execute("refused-1", {
@@ -295,7 +406,7 @@ try {
   assert.equal(readFileSync(sentinel, "utf8"), before.bytes);
   console.log("offline simulation (no Pi runtime, no plugin load): ok");
   console.log("registered tools:", [...registered.keys()].join(","));
-  console.log(`describe/preview/pec/export/verify/cancel, ${rejected.length} rejected requests and abort/refusal paths passed against real pi_author.py`);
+  console.log(`templates/changes/describe/preview/pec/export/verify/cancel, ${rejected.length} rejected requests and abort/refusal paths passed against real pi_author.py`);
 } finally {
   rmSync(root, { recursive: true, force: true });
 }

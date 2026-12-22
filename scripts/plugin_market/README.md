@@ -254,6 +254,234 @@ and withdrawal, cancel and `--pec` behavior are unchanged.
 编号只对应筛选后的原快照，在重取锁复核时仍绑定原条目；无匹配可安全取消，撤回、取消与
 `--pec` 纯输出行为不变。
 
+### Filter declared formats, page the filtered snapshot and combine preview options / 按声明格式筛选、分页已筛选快照与组合预览选项
+
+Add `--format FORMAT` (or `--format=FORMAT`; once) to keep only packages whose
+validated public PEC `formats` declaration contains that format, compared
+case-insensitively after the optional `--query` filter on the same restored
+snapshot inside the initial catalog lock. This matches the public declaration
+only: it never runs an engine, probes actual format support, installs, or
+changes `verified`. An unlisted or empty declaration remains unknown rather than
+rejected: without `--format`, such a package still previews with `declared: no`,
+`support: unknown` and `trust: external`; a format with no declared matches
+leaves an empty list that cancels safely.
+用 `--format FORMAT`（或 `--format=FORMAT`，仅一次）在可选 `--query` 筛选之后，
+于初始目录锁内对同一恢复快照按已校验公开 PEC `formats` 声明做忽略大小写的精确筛选。
+它只匹配公开声明，不运行引擎、不探测实际格式支持、不安装、不改变 `verified`；
+未列出或声明为空的包仍为未知而非拒绝：不加 `--format` 时仍可预览并显示
+`declared: no`、`support: unknown`、`trust: external`；无声明匹配时得到空列表并可安全取消。
+
+Add optional `--page N` and `--page-size N` (space or `=` forms, once each,
+positive integers) to slice the already query/format-filtered snapshot. `--page`
+defaults to 1 and requires `--page-size`; when `--page-size` is omitted, the
+default list, numbering and output are unchanged. With N matched entries, the
+page count is `ceil(N / size)` (an empty result still shows
+`page: 1/1 (no packages)`); the valid range is `1..pages`, and an out-of-range
+page exits 1 with `unavailable:` and no stdout before listing. The menu reports
+`page: p/pages (packages start-end of total)` (prompts/filter/page lines go to
+stderr for `--json` and `--pec`). Displayed entries keep their global numbers in
+the filtered snapshot, not 1..size: with six matches, page 2 of size 2 shows
+numbers 3 and 4. A number or exact share is accepted only while displayed on
+the current page; a number from another page or a share not on the current page
+is rejected with exit 1 and empty stdout, never resolved by hidden lookup or
+silent package swap. After selection the browser reacquires the catalog lock
+and revalidates the originally listed entry and its withdrawal status: if
+another command withdraws or changes it while the browser waits (the lock is
+released during input), rerun the browser to refresh the list and choose again;
+selecting the stale number fails with `selection was withdrawn since it was
+listed; refresh and choose again` and writes nothing. A blank line, `q` or
+`cancel` cancels without revalidation or writes.
+可再加可选 `--page N` 与 `--page-size N`（空格或 `=` 形式，各仅一次，正整数），
+对已完成 query/format 筛选的同一快照切片。`--page` 默认为 1 且必须配
+`--page-size`；省略 `--page-size` 时保持原列表、编号和输出不变。有 N 条匹配时
+页数为 `ceil(N / size)`（空结果仍显示 `page: 1/1 (no packages)`），合法页码为
+`1..pages`，越界页码在列出前以 `unavailable:` 和空 stdout 退出 1。菜单显示
+`page: p/pages (packages start-end of total)`（`--json`/`--pec` 的提示、筛选、页码行
+写入 stderr）。页内条目保留其在筛选快照中的全局编号，不是每页从 1 重新编号：
+例如 6 条匹配、页大小 2 的第 2 页显示 3、4。只有当前页展示的编号或完整分享标识才可选中；
+跨页编号或不在当前页的分享会以退出 1、空 stdout 拒绝，绝不静默查找或换包。
+选择后浏览器重新取锁复核原列出条目及撤回状态：等待输入期间锁已释放，若另一命令
+撤回或修改了该条目，须重跑浏览器刷新列表后重选；输入旧编号会以
+`selection was withdrawn since it was listed; refresh and choose again` 失败且
+不写任何文件。空行、`q` 或 `cancel` 取消时不复查也不写入。
+
+`--pec` and `--compare-old` compose with the same filtered and paged snapshot.
+`--pec` with `--query`/`--format`/`--page` still emits only the selected
+validated six-field public PEC bytes on stdout, with no trailing newline, menu,
+filter/page line, path, profile, binding or confirmation token; filter/page
+prompts stay on stderr, cancellation writes zero stdout bytes and exits 0, and
+withdrawn/changed/invalid choices exit 1 with zero stdout. `--compare-old
+OLD_SHARE` (alias `--compare`) works with `--query`/`--format`/`--page` and
+compares the active selected page entry with the explicit old share from the
+same catalog after revalidation; the read-only result shows old/new source,
+version, withdrawn status and declaration changes without local paths, binding
+writes, authorization, installation, rollback or confirmation token (old
+withdrawn shares remain inspectable for comparison). `--pec` conflicts with
+`--json` and `--compare-old`; duplicate/missing options, unknown old shares and
+stale/withdrawn selections are rejected explicitly.
+`--pec` 与 `--compare-old` 同样可组合到上述筛选及分页快照。带
+`--query`/`--format`/`--page` 的 `--pec` 仍只在标准输出给出选中且已校验的公开 PEC
+六字段字节，无尾换行、菜单、筛选/页码行、路径、配置、绑定或确认 token，筛选/页码
+提示留在标准错误；取消时标准输出为空且退出 0，撤回/变化/非法选择则退出 1 且标准输出
+为空。`--compare-old OLD_SHARE`（别名 `--compare`）可与
+`--query`/`--format`/`--page` 同用，在复核后将当前选中的活动页条目与同一目录显式
+旧分享比较；只读结果展示旧/新来源、版本、撤回状态与声明变化，不显示本机路径、
+不写绑定/授权、不安装、不回滚、不给确认 token（已撤回旧版仍可只读比较）。`--pec`
+不能与 `--json` 或 `--compare-old` 同用；重复/缺失选项、未知旧分享及失效/撤回选择
+均显式拒绝。
+
+With both Firefly versions active in the `$DIR` catalog from the workflow above
+(both declare `gguf` and `strata_pack`; run before the rollback withdrawal),
+this replayable example combines query, declared-format filter and page 2 of
+size 1, showing the global number 2 and selecting only that displayed entry:
+沿用上方工作流 `$DIR` 中两个可用 Firefly 版本（两者均声明 `gguf` 和
+`strata_pack`，在回滚撤回 v2 之前），下面的可重放示例组合 query、声明格式筛选与
+页大小 1 的第 2 页，显示全局编号 2 且只选中该当前页条目：
+
+```sh
+printf '%s\n' '2' |
+  python3 -IBS scripts/plugin_market/browse.py "$DIR" "$BOB" "$FILE" \
+  '{"build":"/demo/build","model":"/demo/model.gguf","format":"gguf","port":9300,"context":2048,"gpu_layers":0}' \
+  --json --query firefly --format gguf --page-size 1 --page 2
+# Menu on stderr includes:
+#   filter: 'firefly'
+#   filter: declared format 'gguf' (declaration only; unlisted remains unknown, not rejected)
+#   page: 2/2 (packages 2-2 of 2)
+#   2. alice/firefly-demo@2.0.0 - Firefly Demo (source: catalog)
+# Entering 1 on this page fails with exit 1, no stdout and
+# "unavailable: package number is not in the available list"; entering
+# alice/firefly-demo@1.0.0 fails with "unavailable: package is unknown or unavailable in this catalog".
+```
+
+For the same filtered page, pure PEC and read-only comparison need only the
+catalog directory:
+同一筛选页的纯 PEC 与只读比较只需目录：
+
+```sh
+printf '%s\n' '2' |
+  python3 -IBS scripts/plugin_market/browse.py "$DIR" \
+  --pec --query firefly --format gguf --page-size 1 --page 2
+printf '%s\n' '2' |
+  python3 -IBS scripts/plugin_market/browse.py "$DIR" \
+  --json --query firefly --format gguf --page-size 1 --page 2 \
+  --compare-old alice/firefly-demo@1.0.0
+```
+
+The first command prints only the selected v2 public PEC JSON (no trailing
+newline); the second prints the read-only `compared` JSON result and never
+writes a binding, confirmation token or preview path. Selecting an out-of-range
+page (for example `--page 3`) exits 1 with no stdout; `--page` without
+`--page-size`, duplicate options, and `--pec` with `--compare-old` also exit 1
+with no stdout and `unavailable:`. `--format` matches declarations only: without
+the filter, a preview using an unlisted profile format (for example `basalt_pack`
+for Firefly) still works and reports `declared: no`, `support: unknown`,
+`trust: external`.
+第一条命令只输出选中的 v2 公开 PEC JSON（无尾换行）；第二条输出只读 `compared`
+JSON 结果，不写绑定、确认 token 或预览路径。越界页码（如 `--page 3`）以退出 1
+且空标准输出拒绝；仅给 `--page` 缺少 `--page-size`、重复选项以及 `--pec` 与
+`--compare-old` 同用也以退出 1、空标准输出和 `unavailable:` 拒绝。`--format`
+只匹配声明：不加该筛选时，使用未列出的 profile 格式（例如 Firefly 的
+`basalt_pack`）仍可预览，并报告 `declared: no`、`support: unknown`、
+`trust: external`。
+
+### List active same-plugin versions before comparing / 比较前列出同插件活动版本
+
+Use `--versions` for an optional read-only list of active versions that share
+the selected entry's exact `author` and plugin `id`; `browse.py DIR --versions
+[--json]` needs only the catalog, and the full existing form validates local
+inputs internally without printing them. Combine it with
+`--query`/`--format`/`--page`/`--page-size` to choose the current entry from a
+filtered/paged menu: selection still accepts only the current page's displayed
+number or exact share and is revalidated against the originally listed entry.
+After revalidation, the versions list is taken from all active entries with the
+same exact `author` and `id` in the current locked catalog snapshot, preserving
+catalog order. It is intentionally not limited by the initial query/format
+filter or page/page-size slice; those options only choose the current entry.
+Same-name packages from another author, same-author packages with another id,
+and withdrawn versions are excluded. The list does not auto-select any version,
+sort by version number, label old/new, run `--compare-old`, or write anything;
+copy an exact listed share into `--compare-old` only when you choose to compare.
+用 `--versions` 可选地只读列出与当前条目精确同 `author` 同插件 `id` 的活动版本；
+`browse.py DIR --versions [--json]` 只需目录，既有完整参数形式仅内部校验本地输入且不输出。
+可与 `--query`/`--format`/`--page`/`--page-size` 组合以从筛选/分页菜单选择当前条目：
+选择仍只接受当前页展示编号或精确分享，并按原列出条目重取锁复核。复核后的版本列表取自
+当前锁定目录快照中全部精确同 `author` 同 `id` 的活动条目，保持目录顺序；它刻意不受
+初始 query/format 筛选或 page/page-size 分页限制，这些选项只用于选择当前条目。公开名
+相同的其他作者、同作者其他 id 以及已撤回版本都不会混入。列表不会自动选中任何版本、
+不按版本号排序、不标旧/新、不执行 `--compare-old`、不写任何文件；仅在选择比较时把清单中
+的精确分享标识复制给 `--compare-old`。
+
+The menu printed before input may reflect entries active at listing time. If
+another active candidate is withdrawn while the browser waits, the
+post-selection locked snapshot excludes it from the versions result (no stale
+withdrawn share is listed there). If the selected entry itself is withdrawn or
+changed while waiting, the browser rejects with the existing refresh message,
+exit 1 and empty stdout; rerun the browser to refresh the list and choose again.
+A blank line, `q` or `cancel` cancels without revalidation or writes.
+`--versions --json` returns `status:"versions"`, the selected `selection`, the
+ordered `versions` public entries (each with `share`, `version`, `source`,
+`author`, `id`, `name`, `sha256`, `digest_checked`, `verified` and
+`withdrawn:false`) and `binding_written:false`; menu/filter/page prompts stay on
+stderr. Plain text prints the selected entry and one `version X: share` line per
+active version with a listing-only notice. `--versions` conflicts with `--pec`
+and `--compare-old` (exit 1, empty stdout, `unavailable:` message), while
+`--json` is supported and cancel keeps the existing cancelled behavior. Existing
+default output, `--pec` pure output and `--compare-old` read-only output are
+unchanged.
+输入前菜单可能显示列出时仍活动的条目；等待期间若其他候选被撤回，选择后的锁定快照会把
+它排除在版本结果之外（清单不输出已撤回旧分享）。若选定条目自身在等待期间被撤回或修改，
+沿用既有刷新提示以退出 1、空 stdout 拒绝；重跑浏览器刷新列表后重选。空行、`q` 或
+`cancel` 取消时不复查也不写入。`--versions --json` 返回 `status:"versions"`、当前
+`selection`、按目录顺序的公开 `versions` 条目（含 `share`、`version`、`source`、
+`author`、`id`、`name`、`sha256`、`digest_checked`、`verified`、`withdrawn:false`）
+及 `binding_written:false`；菜单/筛选/页码提示留在 stderr。普通文本输出当前条目及每个
+活动版本的 `version X: share` 行与会仅列出、不自动比较的说明。`--versions` 与 `--pec`
+或 `--compare-old` 互斥（退出 1、空 stdout、`unavailable:` 提示），支持 `--json`，
+取消沿用既有行为。默认输出、`--pec` 纯输出与 `--compare-old` 只读输出保持不变。
+
+The `author` value is a simulated catalog actor/label, not authentication: an
+exact `author/id@version` share or listing entry never proves who published a
+package, verifies its engine, authorizes execution/installation, or changes
+`verified` (which remains false); compare results likewise do not authenticate
+the author. Use `--versions` only to obtain explicit active shares for
+`--compare-old`, not as trust or identity verification.
+`author` 只是模拟目录中的操作者标签，不构成认证：精确 `author/id@version` 分享或列表条目
+不能证明发布者身份、验证引擎、授权执行/安装或改变 `verified`（仍为 false）；比较结果
+同样不认证作者。`--versions` 仅用于取得供 `--compare-old` 使用的显式活动分享，不是信任
+或身份认证。
+
+Using the two active Firefly versions from the workflow above (before withdrawing
+v2), this replayable example selects v2 through a filtered page while the
+versions list still includes both active same-plugin versions in catalog order:
+沿用上方工作流中两个活动的 Firefly 版本（撤回 v2 之前），下面的可重放示例通过筛选页
+选中 v2，同时版本列表仍按目录顺序列出两个活动同插件版本：
+
+```sh
+printf '%s\n' '2' |
+  python3 -IBS scripts/plugin_market/browse.py "$DIR" \
+  --versions --json --query firefly --page-size 1 --page 2
+# stderr page: 2/2 (packages 2-2 of 2)
+# stdout JSON: status "versions"; selection alice/firefly-demo@2.0.0;
+# versions in catalog order include alice/firefly-demo@1.0.0 (1.0.0)
+# and alice/firefly-demo@2.0.0 (2.0.0); binding_written false.
+
+printf '%s\n' '2' |
+  python3 -IBS scripts/plugin_market/browse.py "$DIR" \
+  --json --query firefly --page-size 1 --page 2 \
+  --compare-old alice/firefly-demo@1.0.0
+```
+
+The first command lists the exact share to use for `--compare-old`; the second
+performs the explicit read-only comparison after revalidation and returns no
+confirmation token or local path. `--versions` itself never selects an old
+version or issues a comparison. `--versions` with `--pec` or `--compare-old`
+conflicts; `--versions` with an out-of-range page follows the existing page
+error behavior.
+第一条命令列出可供 `--compare-old` 使用的精确分享标识；第二条在复核后执行显式只读
+比较，不返回确认 token 或本机路径。`--versions` 本身不会选择旧版本或发起比较；
+`--versions` 与 `--pec` 或 `--compare-old` 互斥；带越界页面的 `--versions`
+沿用既有页码错误行为。
+
 ### Compare the selected version with an old share / 与显式旧版分享比较
 
 Use `--compare-old OLD_SHARE` (alias `--compare OLD_SHARE`) with an explicit old
@@ -276,6 +504,57 @@ silently swap packages. Default output and `--pec` pure output are unchanged;
 不展示私有预览参数、本机路径或确认票，不写绑定/授权、不安装、不回滚、不自动变更；未知旧版
 与选项冲突显式拒绝，旧版撤回/跨包/失效按原比较策略且绝不静默换包。默认与 `--pec` 纯输出不变，
 `--pec` 与 `--compare-old` 冲突。
+
+Use `--format-diff` only with `--compare-old OLD_SHARE` to show an independent
+old-to-new difference of the declared preview formats after the same selection
+revalidation: `old` is always the explicit `--compare-old` share and `new` is the
+selected entry, even when the old share has a higher version label; no version
+sorting, automatic upgrade or ordering is applied. `added`/`removed` list only
+format declarations present in the new/old declaration and absent from the
+old/new one, in original declaration order. An empty declaration is reported as
+unknown (`old_unknown`/`new_unknown`), not as unsupported, and declarations do
+not prove runtime support. Without `--format-diff`, existing compare text and
+JSON are unchanged; with it, JSON adds an independent `format_diff` key and text
+adds a separate `Format declarations (old -> new; declaration only, not
+runtime-tested):` section. `--format-diff` without `--compare-old` exits 1 with
+empty stdout; cancellation keeps the existing cancelled result and writes
+nothing.
+仅在配合 `--compare-old OLD_SHARE` 时可用 `--format-diff`，在相同选择复核后独立展示
+声明预览格式从旧到新的差异：`old` 始终是显式 `--compare-old` 指定分享，`new` 始终是
+当前选定条目，即使用户给出的旧分享版本号更高或顺序反向，也不会按版本号排序、自动升级
+或交换新旧；`added`/`removed` 仅列出新/旧声明中新增/移除的格式声明，保留声明原顺序。
+空声明标为未知（`old_unknown`/`new_unknown`），不视作不支持；声明本身不证明运行支持。
+不带 `--format-diff` 时既有比较文本与 JSON 完全不变；带上时 JSON 仅新增独立
+`format_diff` 键，文本追加独立
+`Format declarations (old -> new; declaration only, not runtime-tested):` 小节。
+在无 `--compare-old` 时使用 `--format-diff` 会以退出 1、空 stdout 拒绝；取消沿用既有
+cancelled 结果且不写入任何文件。
+
+For example, with active `alice/firefly-demo@1.0.0` declaring `gguf` and
+`strata_pack` and `alice/firefly-demo@2.0.0` declaring only `gguf` (the same
+synthetic browser regression data), compare old v1 with selected v2:
+例如目录中活动的 `alice/firefly-demo@1.0.0` 声明 `gguf` 与 `strata_pack`，
+`alice/firefly-demo@2.0.0` 仅声明 `gguf`（与浏览器合成回归数据相同），比较旧 v1
+与选中的 v2：
+
+```sh
+printf '%s\n' '2' |
+  python3 -IBS scripts/plugin_market/browse.py "$DIR" \
+  --json --compare-old alice/firefly-demo@1.0.0 --format-diff
+# stdout adds format_diff: direction "old->new",
+# old_share alice/firefly-demo@1.0.0, new_share alice/firefly-demo@2.0.0,
+# old_formats ["gguf","strata_pack"], new_formats ["gguf"],
+# added [], removed ["strata_pack"], changed true,
+# old_unknown false, new_unknown false,
+# declaration_only true, runtime_tested false, unlisted_unknown true.
+```
+
+Reversing the explicit shares (`--compare-old alice/firefly-demo@2.0.0`, select `1`)
+still shows `old->new` as 2.0.0 -> 1.0.0 with `added: ["strata_pack"]`,
+`removed: []`; omitting `--format-diff` keeps the existing output.
+反向显式分享（`--compare-old alice/firefly-demo@2.0.0` 并选择 `1`）仍按
+2.0.0 -> 1.0.0 的 `old->new` 显示并给出 `added: ["strata_pack"]`、`removed: []`；
+省略 `--format-diff` 则保持既有输出。
 
 Enter a listed number or exact share. A blank line, `q` or `cancel` stops
 without showing a preview or writing anything. `--json` emits the structured
