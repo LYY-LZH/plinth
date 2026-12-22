@@ -793,6 +793,42 @@ fn ensure_installed(app: &Arc<App>, h: &AppHandle, root: &Path, id: EngineId, fa
     a.install(&build, sink)
 }
 
+/// The existing engine install page's Strata path: pick the explicit Engine and
+/// Control packages from the trusted Strata feed, install them through the
+/// verified host, then register, reopen and recheck their out-of-package pair.
+fn ensure_verified_strata_installed(app: &Arc<App>, h: &AppHandle, root: &Path, facts: &HardwareFacts, approved_bytes: u64, sink: &dyn Progress) -> Result<InstalledBuild, plinth_engines::Error> {
+    let a = make(app, root, EngineId::Strata).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
+    if let Some(b) = installed_for(a.as_ref(), facts).into_iter().next() {
+        return Ok(b);
+    }
+    if let Some(f) = existing_builds(a.as_ref(), root, facts).into_iter().next() {
+        app.log(h, "info", "engines", format!("Found {} {} on this PC ({}); linking it instead of downloading", label(EngineId::Strata), f.version, f.root.display()));
+        match a.import(&f, sink) {
+            Ok(b) => return Ok(b),
+            Err(plinth_engines::Error::Cancelled) => return Err(plinth_engines::Error::Cancelled),
+            Err(e @ plinth_engines::Error::ImportConflict(_)) => return Err(e),
+            Err(e) => app.log(h, "warn", "engines", format!("The {} on this PC cannot be linked as it is ({e}); installing verified packages instead", label(EngineId::Strata))),
+        }
+    }
+    let build = install::download_build(a.as_ref(), facts)?;
+    let updater = super::engupd::make_updater(app.as_ref(), root).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
+    let offer = updater.trusted_strata_pair_offer(build.backend, false)?;
+    let plan = plinth_engines::strata::package_host::plan_verified_strata_pair(&updater, &offer)
+        .map_err(|e| plinth_engines::Error::Unsupported(e.to_string()))?;
+    let needed = plan.download_bytes;
+    if needed > approved_bytes.max(guard::CONFIRM_DOWNLOAD_BYTES) {
+        return Err(plinth_engines::Error::Unsupported(format!("{} now needs a {} verified package download ({} bytes). Reopen the install plan and confirm the current package.", label(EngineId::Strata), build.backend.label(), needed)));
+    }
+    app.log(h, "info", "engines", format!("Installing Strata verified packages from the trusted feed: {} + {}", offer.control.source.name, offer.engine.source.name));
+    let installed = plinth_engines::strata::package_host::install_verified_strata_pair(&updater, &offer, sink)
+        .map_err(|e| plinth_engines::Error::Unsupported(e.to_string()))?;
+    if let Some(warning) = installed.warning {
+        app.log(h, "warn", "engines", format!("Strata pair registration warning: {warning}"));
+    }
+    app.log(h, "info", "engines", format!("Strata verified pair registered and reopened at {}", installed.build.root.display()));
+    Ok(installed.build)
+}
+
 /// Watches what the run writes. Past the room the library has left under `PLINTH_MAX_NEW_BYTES` it cancels the task and says
 /// why. `engines/` is not watched: an engine build is usually hardlinked from an existing one (no new bytes, but the file sizes
 /// would be counted); the runtime budget (`.budget.json`) and `downloads/` cover the engine downloads.
@@ -1164,9 +1200,36 @@ pub(super) fn native_install_estimate_blocking(app: &App, root: &Path, id: Engin
 
 fn engine_plan(app: &App, root: &Path, id: EngineId, facts: &HardwareFacts, free: Option<u64>, standalone: bool) -> Result<Value, UiErr> {
     let a = make(app, root, id)?;
+    engine_plan_with(app, root, id, facts, free, standalone, a)
+}
+
+fn engine_plan_with(app: &App, root: &Path, id: EngineId, facts: &HardwareFacts, free: Option<u64>, standalone: bool, a: Arc<dyn EngineAdapter>) -> Result<Value, UiErr> {
     let installed = installed_for(a.as_ref(), facts);
     let found = if installed.is_empty() { existing_builds(a.as_ref(), root, facts) } else { vec![] };
     let needs_download = installed.is_empty() && found.is_empty();
+    // A found build with nothing missing is imported by execution without any download. Keep the same
+    // zero-download link-only plan and do not consult the feed; only resolve verified packages when no
+    // build is found or the found build is incomplete and importing it must fall back to them.
+    let link_only = found.first().is_some_and(|f| f.missing.is_empty());
+    if id == EngineId::Strata && standalone && installed.is_empty() && !link_only {
+        let build = install::download_build(a.as_ref(), facts).map_err(|e| errors::from_engines(&e))?;
+        let updater = super::engupd::make_updater(app, root)?;
+        let offer = updater.trusted_strata_pair_offer(build.backend, false).map_err(|e| errors::from_engines(&e))?;
+        let pp = plinth_engines::strata::package_host::plan_verified_strata_pair(&updater, &offer)
+            .map_err(|e| errors::from_engines(&plinth_engines::Error::Unsupported(e.to_string())))?;
+        let dl = pp.download_bytes;
+        let ip = install::plan_install_for(&EngLibrary::new(root), id, facts).map_err(|e| errors::from_engines(&e))?;
+        let big = Big { download_bytes: dl, write_bytes: 0, target: root.to_path_buf(), ledger_root: root.to_path_buf(), free_bytes: free };
+        return Ok(json!({
+            "engine": id.as_str(), "engine_name": label(id), "installed": false,
+            "link_existing": found.first().map(|f| f.root.to_string_lossy().into_owned()),
+            "download_bytes": dl, "confirm": big.json(), "note": ip.note,
+            "parts": [
+                { "name": "control", "label": "Strata Control", "bytes": offer.control_target.size, "present": pp.control_present },
+                { "name": "engine", "label": format!("{} engine, {} package ({})", label(id), build.backend.label(), offer.engine.source.name), "bytes": offer.engine_target.size, "present": pp.engine_present },
+            ],
+        }));
+    }
     if standalone && needs_download {
         install::download_build(a.as_ref(), facts).map_err(|e| errors::from_engines(&e))?;
     }
@@ -1212,7 +1275,11 @@ pub async fn install_run(app: Arc<App>, h: AppHandle, task: String, root: PathBu
                     eev(&h3, &t3, "running", json!({ "message": mp(Code::QengInstalling, &[("name", json!(name)), ("detail", json!(e.message.clone().unwrap_or_else(|| e.task.clone())))]), "file": e.task, "bytes_done": e.done_bytes, "bytes_total": e.total_bytes, "pct": pct_of(e) }));
                 },
             };
-            ensure_installed(&a2, &h2, &r2, id, &facts, approved_bytes, &sink)
+            if id == EngineId::Strata {
+                ensure_verified_strata_installed(&a2, &h2, &r2, &facts, approved_bytes, &sink)
+            } else {
+                ensure_installed(&a2, &h2, &r2, id, &facts, approved_bytes, &sink)
+            }
         })
         .await
     };
@@ -1373,6 +1440,63 @@ mod tests {
         hw.gpus[0].driver_version = Some("576.02".into());
         assert_eq!(install::download_build(a.as_ref(), &hw).unwrap().backend, plinth_engines::Backend::Cuda12);
         assert_eq!(errors::default_next(Code::Unsupported), [errors::CHOOSE_OTHER_MODEL]);
+    }
+
+    fn external_strata_folder(scan: &Path) -> PathBuf {
+        let dir = scan.join("strata-engine-0.1.56");
+        std::fs::create_dir_all(&dir).unwrap();
+        let files: [(&str, &[u8]); 4] = [
+            ("strata.exe", b"external strata fixture"),
+            ("strata-vision.exe", b"vision"),
+            ("strata_kq.dll", b"kq"),
+            ("BUILD.json", br#"{"version":"0.1.56","commit":"fixture","archs":[60,75,89],"cuda":"12.9","vision":"gpu-cuda12"}"#),
+        ];
+        for &(name, bytes) in &files {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+        let entries: Vec<String> = files
+            .iter()
+            .map(|&(name, bytes)| format!(r#"{{"path":"{name}","sha256":"{}","bytes":{}}}"#, plinth_core::hash::sha256_bytes(bytes), bytes.len()))
+            .collect();
+        let manifest = format!(
+            r#"{{"schema_version":2,"id":"strata-engine","name":"strata-engine","version":"0.1.56","platform":"windows-x86_64","backend":"cuda","archs":["sm_60","sm_75","sm_89"],"entrypoint":"strata.exe","variant":"cuda12","files":[{}],"signature":{{"alg":"ed25519","key_id":"fixture","value":"AAAA"}}}}"#,
+            entries.join(",")
+        );
+        std::fs::write(dir.join("engine-component.json"), manifest).unwrap();
+        let ctl = scan.join("terminal");
+        std::fs::create_dir_all(ctl.join("serve")).unwrap();
+        std::fs::create_dir_all(ctl.join("tools")).unwrap();
+        std::fs::write(ctl.join("serve/server.py"), b"# fixture").unwrap();
+        std::fs::write(ctl.join("tools/strata_tokenizer.py"), b"# fixture").unwrap();
+        let python = plinth_engines::install::control_python(&ctl);
+        std::fs::create_dir_all(python.parent().unwrap()).unwrap();
+        std::fs::write(&python, b"python").unwrap();
+        std::fs::write(ctl.join("BUNDLE.json"), br#"{"schema_version":1,"component":"strata-control","version":"0.1.77"}"#).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_complete_external_strata_is_linked_without_feed_or_download() {
+        let t = tempfile::tempdir().unwrap();
+        let app_dir = t.path().join("app");
+        let lib = app_dir.join("library");
+        std::fs::create_dir_all(&lib).unwrap();
+        let scan = t.path().join("scan");
+        let folder = external_strata_folder(&scan);
+        let adapter: Arc<dyn EngineAdapter> = Arc::new(StrataAdapter::new(EngLibrary::new(&lib)).with_scan_dir(&scan, "a folder you added"));
+        let app = App::for_test(&app_dir);
+        app.settings.lock().unwrap().proxy = Some("http://127.0.0.1:1".into());
+        let facts = HardwareFacts::default();
+        let plan = engine_plan_with(&app, &lib, EngineId::Strata, &facts, None, true, adapter.clone()).unwrap_or_else(|e| panic!("{}", e.plain()));
+        assert_eq!(plan["download_bytes"], json!(0), "{plan}");
+        assert_eq!(plan["link_existing"], json!(folder.to_string_lossy().into_owned()), "{plan}");
+        let found = existing_builds(adapter.as_ref(), &lib, &facts);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].missing.is_empty(), "{:?}", found[0].missing);
+        let imported = adapter.import(&found[0], &plinth_engines::NoProgress).unwrap();
+        assert_eq!(imported.build.version, "0.1.56");
+        assert_eq!(imported.root, lib.join("engines/strata/0.1.56-cuda12"));
+        assert!(!lib.join("engines/strata").read_dir().unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with(".strata-pair-")));
     }
 
     #[test]
