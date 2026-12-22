@@ -7,6 +7,7 @@ use super::{
     state::{gb, gib, App},
 };
 use plinth_core::msg::{Code, Coded};
+use plinth_core::native::is_ninfer_override_table;
 use plinth_runtime::{
     library::{folder_files, native_hub_commit, native_hub_manifest, FolderCap, FolderFile, FolderIndex, MANIFEST_FILE},
     progress::FnSink,
@@ -48,19 +49,7 @@ fn file_kind(role: plinth_core::native::PackRole) -> &'static str {
 }
 
 pub(super) fn import_file_kind(path: &Path) -> &'static str {
-    if is_ninfer_override_table(&path.to_string_lossy()) {
-        return "draft";
-    }
     file_kind(plinth_runtime::gguf_peek::file_role(path))
-}
-
-/// An optional NInfer n-gram table override (`<model>.ngram-<quant>.ninfer`) is a companion of
-/// the base `.ninfer` pack, never a model choice of its own. The Hub path refuses these
-/// explicitly; local library rows must classify them the same way so they never sort ahead of
-/// the runnable pack as the default model.
-fn is_ninfer_override_table(name: &str) -> bool {
-    let file = name.rsplit(['/', '\\']).next().unwrap_or(name).to_ascii_lowercase();
-    file.ends_with(".ninfer") && file.contains(".ngram-")
 }
 
 pub(super) fn is_weights(name: &str) -> bool {
@@ -164,11 +153,7 @@ pub fn list_with_warnings(root: &Path) -> (Vec<Value>, Vec<FolderCap>) {
                 // them, with every file and its role, so the picker can show each one. A folder that holds only
                 // companions keeps them listed, so the model is still visible and its plan can say what is missing.
                 let (main, companions): (Vec<_>, Vec<_>) = files.iter().filter(|f| is_weights(&f.path)).map(|f| {
-                    let (role, arch) = if is_ninfer_override_table(&f.path) {
-                        (plinth_core::native::PackRole::Draft, None)
-                    } else {
-                        plinth_runtime::gguf_peek::file_role_with_arch(&f.absolute)
-                    };
+                    let (role, arch) = plinth_runtime::gguf_peek::file_role_with_arch(&f.absolute);
                     // Only short architecture identifiers are useful as display hints in the library.
                     (f, file_kind(role), arch.filter(|a| a.len() <= 64))
                 }).partition(|(_, kind, _)| *kind == "model");

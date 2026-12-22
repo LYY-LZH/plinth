@@ -476,8 +476,11 @@ async function load() {
   const packEngine = packEngineOf(T.file || idParts[idParts.length - 1] || '');
   const active = instOf();
   const inst = active?.state === 'running' ? active.engine : '';
-  const rowEngine = S.cards.get(T.repo)?.engines?.[0] || S.current?.engine || 'llama_cpp';
-  T.engine = packEngine || fileEngine || (S.current?.repo === T.repo ? S.current.engine : '') || inst || rowEngine;
+  // Only the exact selected library row supplies its engine; another revision of the same
+  // repository and filename must fall back to this row's own card/default engine.
+  const initialSelectedEngine = selectedEngineFor(T.id);
+  const rowEngine = S.cards.get(T.repo)?.engines?.[0] || initialSelectedEngine || 'llama_cpp';
+  T.engine = packEngine || fileEngine || initialSelectedEngine || inst || rowEngine;
   T.preset = T.file_?.preset || 'balanced';
   T.q = '';
   T.extraErr = '';
@@ -517,7 +520,8 @@ const previewBuild = () => (T.selectedBuildEngine === T.engine ? T.selectedBuild
 function currentSelectionBuild() {
   const cur = S.current;
   if (!cur || cur.engine !== T.engine) return '';
-  if (cur.repo !== T.repo || (cur.file && cur.file !== T.file)) return '';
+  // Same repository and filename can exist at another revision; only the exact row's selection may supply a build.
+  if (currentId() !== T.id) return '';
   return buildQueryValue(cur.build);
 }
 

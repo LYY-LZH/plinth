@@ -27,38 +27,37 @@ export function ninferDeviceBinding(selected, gpus, caps) {
     return nvidia.indexOf(n);
   });
   if (ordinals.some((i) => i < 0)) return { args, env };
-  const hasFlag = (flag, legacy) => caps
-    ? caps.probed === true && (Array.isArray(caps.flags) ? caps.flags : []).includes(flag)
-    : legacy;
+  // No capability record is the same unprobed build the Rust adapter falls back to:
+  // the baseline has neither device flag, so CUDA visibility carries the selection.
+  const c = caps || { probed: false, flags: [] };
+  const hasFlag = (flag) => c.probed === true && (Array.isArray(c.flags) ? c.flags : []).includes(flag);
   const order = ['CUDA_DEVICE_ORDER', 'PCI_BUS_ID'];
   if (ordinals.length === 1) {
-    if (hasFlag('--device', true)) {
+    if (hasFlag('--device')) {
       args.push('--device', String(ordinals[0]));
       env.push(order);
-    } else if (caps) {
-      env.push(order, ['CUDA_VISIBLE_DEVICES', String(ordinals[0])]);
     } else {
-      args.push('--device', String(cards[0]));
+      env.push(order, ['CUDA_VISIBLE_DEVICES', String(ordinals[0])]);
     }
-  } else if (hasFlag('--devices', false)) {
+  } else if (hasFlag('--devices')) {
     args.push('--devices', ordinals.join(','));
     env.push(order);
-  } else if (caps) {
-    env.push(order, ['CUDA_VISIBLE_DEVICES', ordinals.join(',')]);
   } else {
-    args.push('--device', String(cards[0]));
+    env.push(order, ['CUDA_VISIBLE_DEVICES', ordinals.join(',')]);
   }
   return { args, env };
 }
 
 export function ninferRingEnv(caps, ringActive, window, retrieve) {
   const env = [];
-  // A probed build that lacks the ring switches keeps them off; an unprobed build lets an
-  // explicit manual ring request through instead of silently dropping it.
-  if (!caps || (!caps.kvmem_ring && (caps.probed === true || !ringActive))) return env;
-  if (caps.host_pageable) env.push(['NINFER_HOST_PAGEABLE', '1']);
-  if (caps.host_backed_reuse) env.push(['NINFER_KV_REUSE_HOSTBACKED', '1']);
-  if (caps.ternary_fast) env.push(['NINFER_TERNARY_PTQ1_FAST', '1']);
+  // An unprobed build (including a missing capability record) lets an explicit manual
+  // ring request through instead of silently dropping it; a probed build without the
+  // ring switches keeps them off.
+  const c = caps || { probed: false, kvmem_ring: false, host_pageable: false, host_backed_reuse: false, ternary_fast: false };
+  if (!c.kvmem_ring && (c.probed === true || !ringActive)) return env;
+  if (c.host_pageable) env.push(['NINFER_HOST_PAGEABLE', '1']);
+  if (c.host_backed_reuse) env.push(['NINFER_KV_REUSE_HOSTBACKED', '1']);
+  if (c.ternary_fast) env.push(['NINFER_TERNARY_PTQ1_FAST', '1']);
   if (ringActive) {
     env.push(['NINFER_KV_WINDOW', String(window)]);
     if (retrieve != null) env.push(['NINFER_KV_RETRIEVE', String(retrieve)]);

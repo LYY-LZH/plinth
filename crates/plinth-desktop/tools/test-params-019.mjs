@@ -953,6 +953,26 @@ test('selecting Basalt without a build, going Back and switching again keeps the
   assert.equal(saveCalls.at(-1)?.file?.engine, 'basalt', 'the saved launch file uses Basalt');
 });
 
+test('a deep link to another revision never inherits the selected revision build or engine', async () => {
+  const selected = { repo: REPO, file: Q8, engine: 'basalt', revision: PIN, library_id: ID_Q8, build: 'v0.7.4-cuda13' };
+  const cards = new Map([[REPO, { engines: ['llama_cpp'] }]]);
+  await openAt(ID_Q8B, { rows: [ROW_PIN, ROW_PIN2], current: selected, cards });
+  const hubCalls = (p) => calls.filter(([cmd, req]) => cmd === 'hub_call' && req.path === p);
+  const catalogs = hubCalls('/params/catalog');
+  assert.ok(catalogs.length > 0, 'the target revision loaded its catalog');
+  assert.ok(catalogs.every(([, req]) => !String(req.query || '').includes('build=')), 'no build from the other revision is sent to the catalog');
+  assert.ok(catalogs.some(([, req]) => decodeURIComponent(String(req.query || '')).includes('engine=llama_cpp&')), 'the target row uses its own engine, not the other revision selection');
+  const fits = hubCalls('/models/fit');
+  assert.ok(fits.length > 0, 'the target revision fitted its preview');
+  assert.ok(fits.every(([, req]) => !Object.hasOwn(req.body || {}, 'build')), 'no build from the other revision is sent to fit');
+  calls.length = 0;
+  await params.actions['params-save-start'](btn());
+  const start = calls.find(([cmd]) => cmd === 'instance_start');
+  assert.ok(start, 'Save and start requested instance_start');
+  assert.equal(start[1].engine, 'llama_cpp', 'the start uses the target row engine');
+  assert.equal(Object.hasOwn(start[1], 'build'), false, 'the start does not inherit the other revision build');
+});
+
 test('changing the selected engine drops an inherited build while same-engine build updates keep it', async () => {
   const previous = { settings: S.settings, current: S.current, run: S.run };
   try {

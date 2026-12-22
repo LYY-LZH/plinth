@@ -2051,6 +2051,8 @@ mod tests {
             .with_scan_dir(source.clone(), "test");
         let found = adapter.discover_existing_readonly();
         assert_eq!(found.len(), 2);
+        assert_eq!(found[0].version, "120a", "found builds are offered newest first");
+        assert_eq!(found[1].version, "86");
         let chosen = matching_found_build(found, &source.to_string_lossy(), Some(&second_exe.to_string_lossy())).unwrap();
         assert_eq!(chosen.server_exe, second_exe);
         let installed = adapter.import(&chosen, &plinth_engines::adapter::NoProgress).unwrap();

@@ -236,7 +236,7 @@ pub fn layout(files: &[RepoFile], ple_files: &[String]) -> RepoLayout {
         } else if lname.ends_with(".onnx") {
             l.onnx.push(f.clone());
         } else if lname.ends_with(".strata") || lname.ends_with(".basalt")
-            || (lname.ends_with(".ninfer") && !lname.contains(".ngram-"))
+            || (lname.ends_with(".ninfer") && !plinth_core::native::is_ninfer_override_table(&lname))
         {
             // `.ngram-*.ninfer` are optional NInfer table overrides, not standalone model choices.
             l.native_packs.push(f.clone());

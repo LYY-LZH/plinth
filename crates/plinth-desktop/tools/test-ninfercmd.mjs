@@ -23,6 +23,21 @@ test('explicit cards become CUDA ordinals within the NVIDIA cards', () => {
   });
 });
 
+test('an unprobed or missing capability record binds through CUDA visibility like the Rust adapter', () => {
+  assert.deepEqual(ninferDeviceBinding([1], GPUS, null), {
+    args: [],
+    env: [['CUDA_DEVICE_ORDER', 'PCI_BUS_ID'], ['CUDA_VISIBLE_DEVICES', '0']],
+  });
+  assert.deepEqual(ninferDeviceBinding([1, 2], GPUS, null), {
+    args: [],
+    env: [['CUDA_DEVICE_ORDER', 'PCI_BUS_ID'], ['CUDA_VISIBLE_DEVICES', '0,1']],
+  });
+  assert.deepEqual(ninferDeviceBinding([1, 2], GPUS, { probed: false, flags: [] }), {
+    args: [],
+    env: [['CUDA_DEVICE_ORDER', 'PCI_BUS_ID'], ['CUDA_VISIBLE_DEVICES', '0,1']],
+  });
+});
+
 test('a build without device flags is bound through CUDA visibility', () => {
   const caps = { probed: true, flags: [] };
   assert.deepEqual(ninferDeviceBinding([1], GPUS, caps), {
@@ -84,6 +99,12 @@ test('KV ring environment matches the effective launch settings', () => {
     ['NINFER_KV_RING', '1'],
   ]);
   assert.deepEqual(ninferRingEnv({ probed: false, kvmem_ring: false }, false, 8192, null), []);
+  assert.deepEqual(ninferRingEnv(null, true, 8192, 512), [
+    ['NINFER_KV_WINDOW', '8192'],
+    ['NINFER_KV_RETRIEVE', '512'],
+    ['NINFER_KV_RING', '1'],
+  ]);
+  assert.deepEqual(ninferRingEnv(null, false, 8192, null), []);
 });
 
 test('the copied command carries environment assignments in the advertised shell', () => {

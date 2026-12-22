@@ -356,8 +356,43 @@ fn candidate_build_dirs(lib: &Library, engine: EngineId) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+/// Human version order: digit runs compare by value (`120a` is newer than `89`, `0.1.10`
+/// newer than `0.1.9`), and the remaining runs compare as text.
+pub(crate) fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (mut ai, mut bi) = (a.as_bytes(), b.as_bytes());
+    loop {
+        let Some((&ac, &bc)) = ai.first().zip(bi.first()) else {
+            return ai.len().cmp(&bi.len()).then_with(|| a.cmp(b));
+        };
+        let a_digit = ac.is_ascii_digit();
+        let b_digit = bc.is_ascii_digit();
+        let a_end = ai.iter().position(|&c| c.is_ascii_digit() != a_digit).unwrap_or(ai.len());
+        let b_end = bi.iter().position(|&c| c.is_ascii_digit() != b_digit).unwrap_or(bi.len());
+        if a_digit && b_digit {
+            let a_num = &ai[..a_end];
+            let b_num = &bi[..b_end];
+            let a_trim = &a_num[a_num.iter().position(|&c| c != b'0').unwrap_or(a_num.len())..];
+            let b_trim = &b_num[b_num.iter().position(|&c| c != b'0').unwrap_or(b_num.len())..];
+            let ord = a_trim.len().cmp(&b_trim.len()).then_with(|| a_trim.cmp(b_trim));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        } else if a_digit != b_digit {
+            return if a_digit { Ordering::Greater } else { Ordering::Less };
+        } else {
+            let ord = ai[..a_end].iter().map(u8::to_ascii_lowercase).cmp(bi[..b_end].iter().map(u8::to_ascii_lowercase));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        ai = &ai[a_end..];
+        bi = &bi[b_end..];
+    }
+}
+
 fn order_installed_builds(lib: &Library, engine: EngineId, mut v: Vec<InstalledBuild>) -> Vec<InstalledBuild> {
-    v.sort_by(|a, b| b.build.version.cmp(&a.build.version).then_with(|| a.root.cmp(&b.root)));
+    v.sort_by(|a, b| version_cmp(&b.build.version, &a.build.version).then_with(|| a.root.cmp(&b.root)));
     crate::active::put_active_first(lib, engine, &mut v);
     v
 }
@@ -887,6 +922,20 @@ mod tests {
         assert_eq!(parse_build_ref(EngineId::Ninfer, "86/cuda13").unwrap().backend, Backend::Cuda13);
         assert!(parse_build_ref(EngineId::Ninfer, "120a").is_none());
         assert!(parse_build_ref(EngineId::Ninfer, "120a-unknown").is_none());
+    }
+
+    #[test]
+    fn installed_builds_order_versions_by_number_not_plain_string_order() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        written_build(&lib, EngineId::Ninfer, "89", Backend::Cuda13);
+        written_build(&lib, EngineId::Ninfer, "120a", Backend::Cuda13);
+        written_build(&lib, EngineId::Strata, "0.1.9", Backend::Cuda13);
+        written_build(&lib, EngineId::Strata, "0.1.10", Backend::Cuda13);
+        let ninfer: Vec<String> = installed_builds(&lib, EngineId::Ninfer).into_iter().map(|b| b.build.version).collect();
+        assert_eq!(ninfer, ["120a", "89"]);
+        let strata: Vec<String> = installed_builds(&lib, EngineId::Strata).into_iter().map(|b| b.build.version).collect();
+        assert_eq!(strata, ["0.1.10", "0.1.9"]);
     }
 
     fn meta() -> BuildMeta {

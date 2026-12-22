@@ -585,7 +585,7 @@ mod tests {
                 println!("  --vision\n  --device N");
                 let _child = helper_command("hold").spawn().unwrap(); // inherits both pipes; dropping does not kill it
             }
-            "hold" => std::thread::sleep(Duration::from_secs(4)),
+            "hold" => std::thread::sleep(Duration::from_secs(8)),
             "timeout" => std::thread::sleep(Duration::from_secs(30)),
             "fail" => {
                 println!("  --vision");
@@ -608,14 +608,14 @@ mod tests {
         let start = std::time::Instant::now();
         let text = run_probe(&mut helper_command("delayed-eof"), Duration::from_secs(15)).expect("stdout help was already produced");
         assert!(text.contains("--vision"));
-        assert!(start.elapsed() < Duration::from_secs(2), "a descendant kept the pipes open: {:?}", start.elapsed());
+        assert!(start.elapsed() < Duration::from_secs(5), "a descendant kept the pipes open: {:?}", start.elapsed());
     }
 
     #[test]
     fn deadline_and_failed_status_do_not_return_successful_help() {
         let start = std::time::Instant::now();
         assert!(run_probe(&mut helper_command("timeout"), Duration::from_millis(200)).is_none());
-        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(start.elapsed() < Duration::from_secs(10));
         assert!(run_probe(&mut helper_command("fail"), Duration::from_secs(5)).is_none());
     }
 

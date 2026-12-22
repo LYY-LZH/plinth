@@ -1186,6 +1186,18 @@ mod tests {
     }
 
     #[test]
+    fn library_listing_keeps_the_ninfer_pack_and_skips_ngram_override_tables() {
+        let (_d, lib) = lib_with(&[
+            ("local/demo/imported/demo.ninfer", 1000),
+            ("local/demo/imported/demo.ngram-q8.ninfer", 200),
+            ("local/only-table/imported/demo.ngram-q8.ninfer", 200),
+        ]);
+        let l = list_library_models(&lib);
+        let ids: Vec<(&str, u64)> = l.iter().map(|m| (m.id.as_str(), m.size_bytes)).collect();
+        assert_eq!(ids, [("local/demo/imported/demo.ninfer", 1000)], "the table override is not a runnable model");
+    }
+
+    #[test]
     fn model_ids_cannot_leave_the_models_folder() {
         let (d, lib) = lib_with(&[("o/m/m.gguf", 1)]);
         std::fs::write(d.path().join("secret.gguf"), b"x").unwrap();

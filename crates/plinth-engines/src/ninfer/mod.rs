@@ -139,7 +139,7 @@ impl NinferAdapter {
                 }
             }
         }
-        out.sort_by(|a, b| a.server_exe.cmp(&b.server_exe));
+        out.sort_by(|a, b| crate::engine_build::version_cmp(&b.version, &a.version).then_with(|| a.server_exe.cmp(&b.server_exe)));
         out
     }
 }
@@ -415,6 +415,9 @@ pub fn model_components(model: &ModelFiles) -> (bool, bool) {
 
 /// Builds the Plinth model record for a native `.ninfer` file from its header.
 pub fn model_files(path: &Path) -> Result<ModelFiles> {
+    if plinth_core::native::is_ninfer_override_table(&path.to_string_lossy()) {
+        return Err(invalid_pack(path, "this is an optional NInfer n-gram table override, not a standalone model; choose the base .ninfer pack"));
+    }
     let pack = read_pack(path)?;
     let path = &pack.shards[0];
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("model").to_string();
@@ -1458,6 +1461,16 @@ mod tests {
         write_test_entry(&path, &directory, 0);
         let error = model_files(&path).unwrap_err().to_string();
         assert!(error.contains("entry length differs"), "{error}");
+    }
+
+    #[test]
+    fn an_ngram_override_table_is_not_a_standalone_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("demo.ngram-q8.ninfer");
+        let directory = test_directory(serde_json::json!([{"path": null, "payload_bytes": 32}]), 32);
+        write_test_entry(&path, &directory, 32);
+        let error = model_files(&path).unwrap_err().to_string();
+        assert!(error.contains("n-gram table override"), "{error}");
     }
 
     #[test]

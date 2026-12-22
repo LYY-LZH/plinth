@@ -162,7 +162,7 @@ pub(super) fn candidate<'a>(report: &'a ProbeReport, file: &'a RepoFile) -> Resu
         if !file.name().to_ascii_lowercase().ends_with(".ninfer") {
             return Err(refuse(format!("{} is not a .ninfer pack.", file.path)));
         }
-        if file.name().to_ascii_lowercase().contains(".ngram-") {
+        if plinth_core::native::is_ninfer_override_table(file.name()) {
             return Err(refuse(format!("{} is an optional NInfer table override, not a standalone model. Choose the base .ninfer pack instead.", file.path)));
         }
         for part in ninfer_parts(&report.repo_files, file) {

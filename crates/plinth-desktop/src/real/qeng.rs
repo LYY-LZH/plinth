@@ -661,7 +661,7 @@ pub fn plan_blocking_for_model_with_build(app: &App, root: &Path, id: EngineId, 
     let mut planned_chosen = if strata_default { None } else { chosen.clone() };
     let found = if installed.is_empty() { existing_builds(a.as_ref(), root, facts) } else { vec![] };
     let linkable = !found.is_empty();
-    if id == EngineId::Ninfer && installed.is_empty() {
+    if id == EngineId::Ninfer && installed.is_empty() && !linkable {
         return Err(ui(Code::QengNinferMissing, &[("engine", json!(label(id)))], &[errors::GO_ENGINES]));
     }
     let install_bytes = if installed.is_empty() && !linkable { ip.download_bytes() } else { 0 };
@@ -729,6 +729,13 @@ pub fn plan_blocking_for_model_with_build(app: &App, root: &Path, id: EngineId, 
             } else {
                 "Run this Basalt pack as it is; Plinth did not publish these bytes, so it starts what is there and Basalt decides at load."
             }));
+        } else if id == EngineId::Ninfer {
+            // NInfer runs the native pack in place with the existing build: importing the
+            // discovered build writes no derived files, so do not show the GGUF estimate.
+            write_bytes = 0;
+            needs_prepare = false;
+            exact = true;
+            steps.push(json!("Run the native NInfer model in place; nothing is copied or converted."));
         } else {
             write_bytes = estimated_write(&lib, id, &model);
             // no build yet, so nothing can be planned: the estimate is the only sign of work, and the run plans again after the install
@@ -1237,10 +1244,14 @@ pub(super) fn native_install_estimate_blocking(app: &App, root: &Path, id: Engin
 fn engine_plan(app: &App, root: &Path, id: EngineId, facts: &HardwareFacts, free: Option<u64>, standalone: bool, selected: Option<&plinth_engines::BuildRef>) -> Result<Value, UiErr> {
     let a = make(app, root, id)?;
     let lib = EngLibrary::new(root);
-    let chosen = selected_installed_state(&lib, id, selected)?.chosen;
-    let installed: Vec<InstalledBuild> = match &chosen {
-        Some(b) => vec![b.clone()],
-        None => installed_for(a.as_ref(), facts),
+    let ModelBuildSelection { chosen, strata_unpinned } = selected_installed_state(&lib, id, selected)?;
+    let installed: Vec<InstalledBuild> = if strata_unpinned {
+        installed_for(a.as_ref(), facts)
+    } else {
+        match &chosen {
+            Some(b) => vec![b.clone()],
+            None => installed_for(a.as_ref(), facts),
+        }
     };
     let found = if installed.is_empty() { existing_builds(a.as_ref(), root, facts) } else { vec![] };
     let needs_download = installed.is_empty() && found.is_empty();
@@ -1253,7 +1264,9 @@ fn engine_plan(app: &App, root: &Path, id: EngineId, facts: &HardwareFacts, free
     let ip = install_plan_for(&lib, id, facts).map_err(|e| errors::from_engines(&e))?;
     let dl = if needs_download { ip.download_bytes() } else { 0 };
     let big = Big { download_bytes: dl, write_bytes: 0, target: root.to_path_buf(), ledger_root: root.to_path_buf(), free_bytes: free };
-    let selected_build = installed.first().map(selected_build_entry_json);
+    // A default Strata plan has no model yet to choose a ready conversion for; leave the build
+    // unpinned so the later model-aware plan can pick the build that owns the converted files.
+    let selected_build = if strata_unpinned { None } else { installed.first().map(selected_build_entry_json) };
     let launch_ready = !installed.is_empty();
     let preparable = launch_ready || !found.is_empty() || id != EngineId::Ninfer;
     Ok(json!({
@@ -1533,8 +1546,43 @@ fn an_installed_build_needs_no_downloadable_package_307() {
         name
     }
 
+    static NINFER_SCAN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn write_ninfer_model(path: &Path) {
+        let directory = json!({
+            "components": {"text": {"config": {"model_type": "qwen3_5", "max_position_embeddings": 32768}}},
+            "objects": [{"id": "weights", "kind": "resource", "encoding": "raw", "offset": 0, "bytes": 32}],
+            "bindings": {}, "uses": [], "files": [{"path": null, "payload_bytes": 32}],
+            "metadata": {"name": "Discoverable NInfer model"}
+        });
+        let json = serde_json::to_vec(&directory).unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"NINFER\0\x03");
+        bytes.extend_from_slice(&(json.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&[3u8; 16]);
+        bytes.extend_from_slice(&json);
+        bytes.resize(bytes.len().div_ceil(4096) * 4096, 0);
+        bytes.resize(bytes.len() + 32, 7);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    struct ScanEnv(Option<std::ffi::OsString>);
+
+    impl Drop for ScanEnv {
+        fn drop(&mut self) {
+            // SAFETY: every test that reads or sets PLINTH_ENGINE_SCAN or builds a NInfer adapter holds NINFER_SCAN_LOCK.
+            unsafe {
+                match &self.0 {
+                    Some(v) => std::env::set_var("PLINTH_ENGINE_SCAN", v),
+                    None => std::env::remove_var("PLINTH_ENGINE_SCAN"),
+                }
+            }
+        }
+    }
+
     #[test]
     fn ninfer_native_engine_plan_reports_a_missing_build_and_keeps_the_selected_one() {
+        let _scan = NINFER_SCAN_LOCK.lock().unwrap();
         let t = tempfile::tempdir().unwrap();
         let root = t.path().join("lib");
         let app = App::for_test(&root);
@@ -1598,6 +1646,58 @@ fn an_installed_build_needs_no_downloadable_package_307() {
         plinth_engines::active::write(&lib, EngineId::Ninfer, &older, None, "restore").unwrap();
         let adapter = make(&app, &root, EngineId::Ninfer).unwrap();
         assert_eq!(installed_for(adapter.as_ref(), &hw).first().unwrap().build.version, "2025.1");
+    }
+
+    #[test]
+    fn a_discoverable_ninfer_build_plans_before_it_is_imported() {
+        let _scan = NINFER_SCAN_LOCK.lock().unwrap();
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        let scan = t.path().join("scan");
+        let models = t.path().join("models");
+        std::fs::create_dir_all(&scan).unwrap();
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::write(scan.join("ninfer-serve.exe"), b"fixture NInfer build").unwrap();
+        let model_path = models.join("demo.ninfer");
+        write_ninfer_model(&model_path);
+        let _env = {
+            let old = std::env::var_os("PLINTH_ENGINE_SCAN");
+            // SAFETY: this test and the other NInfer plan test hold NINFER_SCAN_LOCK while the variable is set.
+            unsafe { std::env::set_var("PLINTH_ENGINE_SCAN", &scan) };
+            ScanEnv(old)
+        };
+        let app = App::for_test(&root);
+        let hw = HardwareFacts {
+            gpus: vec![plinth_engines::GpuFacts {
+                name: "RTX 5070 Ti fixture".into(), vendor: plinth_engines::GpuVendor::Nvidia,
+                vram_total_mib: 16 * 1024, vram_free_mib: None, compute_capability: Some((12, 0)),
+                driver_version: Some("621.47".into()),
+            }],
+            ram_total_bytes: 32 << 30, ram_free_bytes: None,
+        };
+        let estimate = native_install_estimate_blocking(&app, &root, EngineId::Ninfer, &hw, None, None).unwrap();
+        assert_eq!(estimate["installed"], json!(false), "{estimate}");
+        assert_eq!(estimate["preparable"], json!(true), "the discoverable build can be imported by the run: {estimate}");
+        assert_eq!(estimate["download_bytes"], json!(0), "{estimate}");
+        assert_eq!(Path::new(estimate["link_existing"].as_str().unwrap()), scan.as_path(), "{estimate}");
+        let plan = plan_blocking_for_model_with_build(&app, &root, EngineId::Ninfer, &model_path, None, None, &hw, None, &plinth_engines::NoProgress)
+            .unwrap_or_else(|e| panic!("a discoverable build is preparable before import: {}", e.plain()));
+        assert_eq!(plan.json["engine_install"]["needed"], json!(true), "{}", plan.json);
+        assert_eq!(Path::new(plan.json["engine_install"]["link_existing"].as_str().unwrap()), scan.as_path(), "{}", plan.json);
+        assert_eq!(plan.big.download_bytes, 0, "linking a discovered build downloads nothing");
+        assert_eq!(plan.big.write_bytes, 0, "NInfer runs the pack in place and writes nothing");
+        assert!(!plan.needs_prepare, "no conversion or preparation is needed before linking the build");
+        assert!(plan.json["problems"].as_array().unwrap().is_empty(), "{}", plan.json);
+        let bare = t.path().join("bare");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::write(bare.join("unrelated.txt"), b"not an engine").unwrap();
+        // SAFETY: still under NINFER_SCAN_LOCK, an empty scan has no NInfer build and keeps the coded refusal.
+        unsafe { std::env::set_var("PLINTH_ENGINE_SCAN", &bare) };
+        let refusal = match plan_blocking_for_model_with_build(&app, &root, EngineId::Ninfer, &model_path, None, None, &hw, None, &plinth_engines::NoProgress) {
+            Ok(_) => panic!("without any installed or discoverable build the plan must refuse"),
+            Err(e) => e,
+        };
+        assert_eq!(refusal.coded.code, Code::QengNinferMissing);
     }
 
     #[test]
@@ -2890,6 +2990,13 @@ mod ple_step_b_desktop_tests {
             "the newer build is first in the installed list"
         );
         let app = Arc::new(App::for_test(&fx.root));
+
+        // The engine estimate also leaves a default Strata build unpinned: it has no model yet to
+        // pick the ready conversion, so it must not pin the newer build into the plan.
+        let estimate = native_install_estimate_blocking(&app, &fx.root, EngineId::Strata, &hw(), None, None)
+            .unwrap_or_else(|u| panic!("{}", u.plain()));
+        assert_eq!(estimate["launch_ready"], true, "{estimate}");
+        assert!(estimate["selected_build"].is_null(), "a default Strata estimate stays unpinned for the model-aware plan: {estimate}");
 
         // No explicit build and no active pointer: plan and readiness use the ready old build.
         let q = plan_blocking_for_model_with_build(&app, &fx.root, EngineId::Strata, &fx.main, Some(&fx.model_id), None, &hw(), None, &plinth_engines::NoProgress)
