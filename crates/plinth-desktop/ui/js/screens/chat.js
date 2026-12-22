@@ -18,7 +18,9 @@ const el = () => $('[data-view=chat]');
 const target = chatTarget(api);
 const local = () => target.state.kind === 'local';
 byokChanges.addEventListener('change', () => {
+  dropParked();
   if (local()) return;
+  forgetTurn();
   target.invalidate();
   if (el() && !el().hidden) render();
 });
@@ -92,19 +94,26 @@ function attachmentsHtml(m) {
   return m.attachments?.length ? `<div class="msg-attach">${m.attachments.map((a) => messageHtml(a, h)).join('')}</div>` : '';
 }
 
-export function msgHtml(m) {
+export function msgHtml(m, i) {
   // The model's thinking streams before its answer (the event carries it as `thinking`, see store.js); it is shown as
   // plain text before the answer, quiet, and never mixed into what the conversation sends back.
   const think = m.thinking ? `<p class="think">${esc(m.thinking)}</p>` : '';
   // _new is set once, when the message is pushed: the bubble rises as it arrives, and a streamed patch never re-enters.
-  if (m.role === 'system') return `<details class="msg assistant"><summary>${t('chat.summary')}</summary><p>${esc(m.content)}</p></details>`;
+  if (m.role === 'system') {
+    // A summary is local history. Only an explicit click copies its own text into the separate editable BYOK preview;
+    // nothing is sent until the user reviews and confirms the host's native dialog.
+    const pick = Number.isInteger(i)
+      ? `<div class="chips"><button type="button" class="btn btn-outline sm" data-action="chat-summary-byok" data-i="${i}" ${S.chat?.busy ? 'disabled' : ''}>${t('chat.summary_to_byok')}</button></div>`
+      : '';
+    return `<details class="msg assistant"><summary>${t('chat.summary')}</summary><p>${esc(m.content)}</p>${pick}</details>`;
+  }
   const refused = m.refused ? `<p class="t-meta">${t('chat.turn_refused')}</p>` : '';
   return `<div class="msg ${m.role}${m.done === false ? ' live' : ''}${m._new ? ' enter' : ''}${m.refused ? ' refused' : ''}"><span class="who">${m.role === 'user' ? t('chat.you') : esc(m.model || S.instance.name || t('common.models'))}</span>${think}<p>${esc(m.content) || (m.done === false ? '<span class="caret"></span>' : '')}${m.done === false && m.content ? '<span class="caret"></span>' : ''}${m.cancelled ? t('chat.stopped') : ''}</p>${attachmentsHtml(m)}${refused}</div>`;
 }
 
 // Keep the global stats strip for onboarding only. Each desktop answer owns its footer.
-export function replyHtml(m) {
-  const bubble = msgHtml(m);
+export function replyHtml(m, i) {
+  const bubble = msgHtml(m, i);
   if (m.role !== 'assistant') return bubble;
   const s = m.stats || {};
   const number = (v, digits, unit) => Number.isFinite(v) ? `${v.toFixed(digits)} ${unit}` : '—';
@@ -167,22 +176,124 @@ function spaceHtml() {
     ${same && canCompact(c.messages) ? `<button class="btn btn-pebble sm" data-action="chat-compact" ${pendingFiles || c.busy || !info.max ? 'disabled' : ''}>${t('chat.compact')}</button>` : ''}`;
 }
 
+// External drafts and answers never enter local chat history or settings.
+let external = { text: '' };
+// Unsent text from an idle verified preview, parked only across a Chat panel navigation
+// in this window. It holds no ticket or reply and must re-verify the same profile.
+// Text whose outcome may already have left the app (or is unknown) keeps its existing
+// warning instead of returning as an unsent draft. Cancel-before-handoff, stale and
+// unverified results are definitely unsent and return without a possible-delivery warning.
+const MAYBE_SENT = new Set(['chat.turn_stopped', 'chat.turn_discarded', 'chat.turn_failed']);
+let parked = null;
+let parkedEpoch = 0;
+function dropParked() {
+  parked = null;
+  parkedEpoch++;
+}
+function cautionStatus(status) {
+  return MAYBE_SENT.has(status) ? status : null;
+}
+function sameParked(state, draft) {
+  return !!draft && state.kind === 'verified' &&
+    state.keyRef === draft.keyRef && state.baseUrl === draft.baseUrl && state.model === draft.model;
+}
+function forgetTurn() {
+  const old = external;
+  external = { text: '' };
+  if (old.id) void api.cancelTurn(old.id).catch(() => {});
+}
+
+export function destroy() {
+  // Retire the ticket/reply as before; verified text stays in memory, and a possibly-sent
+  // or unknown outcome also keeps its warning across navigation.
+  if (target.state.kind === 'verified') {
+    parked = !external.busy && external.text ? {
+      keyRef: target.state.keyRef, baseUrl: target.state.baseUrl, model: target.state.model, text: external.text,
+      status: cautionStatus(external.status),
+    } : null;
+    parkedEpoch++;
+  }
+  forgetTurn();
+  if (!local()) el()?.replaceChildren?.();
+  target.local();
+}
+
+async function cancelTurn() {
+  const old = external;
+  if (!old.busy) return;
+  const stopped = external = { text: old.text, status: 'chat.turn_cancelled' };
+  if (old.id) {
+    stopped.status = 'chat.turn_stopped';
+    if (!await api.cancelTurn(old.id).catch(() => true)) stopped.status = 'chat.turn_cancelled';
+  }
+  if (external === stopped) render();
+}
+
+async function reviewTurn() {
+  const profile = target.state;
+  const text = $('#byok-text')?.value;
+  if (profile.kind !== 'verified' || external.busy || !text?.trim() || !profile.displayUrl.startsWith('https://')) return;
+  const job = external = { text, busy: true, status: 'chat.turn_wait' };
+  const same = () => job === external && target.state === profile;
+  render();
+  try {
+    const id = await api.prepareTurn(profile.keyRef, text);
+    if (!same()) {
+      await api.cancelTurn(id);
+      return;
+    }
+    job.id = id;
+    // Only the host's native question can authorize the immutable snapshot.
+    const answer = await api.reviewTurn(id);
+    if (same()) external = { text: '', answer, status: 'chat.turn_reply' };
+  } catch (e) {
+    if (!same()) return;
+    external = { text, status: e?.raw === 'byok_cancelled' ? 'chat.turn_cancelled'
+      : e?.raw === 'byok_after_handoff' ? 'chat.turn_discarded'
+      : e?.raw === 'byok_caller_unverified' ? 'chat.turn_unverified'
+      : e?.raw === 'byok_stale' ? 'chat.turn_stale' : 'chat.turn_failed' };
+  }
+  if (target.state === profile) render();
+}
+
+function turnHtml(url) {
+  if (!url.startsWith('https://')) return `<p>${t('chat.turn_https')}</p>`;
+  const { busy, status, answer } = external;
+  return `<label>${t('chat.turn_text')}
+      <textarea class="input" id="byok-text" rows="6" autocomplete="off" spellcheck="false" ${busy ? 'readonly' : ''}></textarea>
+    </label>
+    <button type="button" class="btn btn-primary" id="byok-review">${t(busy ? 'chat.turn_stop' : 'chat.turn_review')}</button>
+    <p role="status">${status ? t(status) : ''}</p>
+    ${answer == null ? '' : `<div class="msg assistant"><p>${esc(answer)}</p></div>`}`;
+}
+
 function renderPreview() {
   const { kind, displayUrl, model } = target.state;
   const label = { checking: 'chat.target_checking', missing: 'chat.target_missing',
-    repair: 'chat.target_repair', failed: 'chat.target_failed', verified: 'chat.target_verified' }[kind];
+    repair: 'chat.target_repair', failed: 'chat.target_failed', unavailable: 'chat.target_failed',
+    verified: 'chat.target_verified' }[kind];
   redrawKeepFocus(el(), () => {
     el().innerHTML = `
       <div class="page-head"><h1 class="t-display" id="h-chat" tabindex="-1">${t('common.chat')}</h1></div>
       <section class="card">
         <h2 class="t-card">${t('chat.target_preview')}</h2>
-        ${kind === 'verified' ? `<p class="t-item">${esc(model)}</p><p class="t-meta">${esc(displayUrl)}</p>` : ''}
-        <p role="status">${t(label)}</p>
+        ${kind === 'verified' ? `<div class="msg"><p><bdi>${esc(model)}</bdi></p><p dir="ltr">${esc(displayUrl)}/chat/completions</p></div>` : ''}
+        <p role="status">${kind === 'verified' && !displayUrl.startsWith('https://') ? '' : t(label)}</p>
+        ${kind === 'verified' ? turnHtml(displayUrl) : ''}
         <div class="chips">
           <button class="btn btn-primary" data-action="chat-local">${t('chat.target_return')}</button>
           ${kind === 'checking' ? '' : `<button class="btn btn-outline" data-action="chat-byok">${t('chat.target_retry')}</button>`}
         </div>
       </section>`;
+    const box = $('#byok-text');
+    if (box) {
+      box.value = external.text;
+      box.addEventListener('input', () => {
+        if (external.busy) { void cancelTurn(); return; }
+        external.text = box.value;
+      });
+      $('#byok-review').addEventListener('click', external.busy ? cancelTurn : reviewTurn);
+    }
   });
 }
 
@@ -212,7 +323,7 @@ export function render() {
         ${on ? `<button class="btn btn-pebble sm" data-action="goto" data-to="models/downloaded">${t('chat.switch_model')}</button>` : ''}</div>
       </header>
       ${on ? '' : `<div class="notice">${ico('info')}<span>${t('chat.start_a_model_first_to')} <button class="link" data-action="goto" data-to="workspace">${t('chat.go_to_studio_to_start')}</button></span></div>`}
-      <div class="chat-list" id="chat-list" role="log" aria-live="polite" aria-label="${ta('chat.conversation')}">${c.messages.length ? c.messages.map(replyHtml).join('') : `<div class="chat-empty"><p class="t-item">${t('chat.say_something')}</p><p class="t-meta">${t('chat.type_here_enter_sends_shift')}</p></div>`}</div>
+      <div class="chat-list" id="chat-list" role="log" aria-live="polite" aria-label="${ta('chat.conversation')}">${c.messages.length ? c.messages.map((m, i) => replyHtml(m, i)).join('') : `<div class="chat-empty"><p class="t-item">${t('chat.say_something')}</p><p class="t-meta">${t('chat.type_here_enter_sends_shift')}</p></div>`}</div>
       ${c.error ? errorBlock(c.error, ERROR_ACTIONS) : ''}
       ${composerHtml(on)}
     </section>
@@ -247,6 +358,7 @@ export function render() {
 }
 
 export function update(what) {
+  if (!local() && document.activeElement?.id === 'byok-text') return;
   if (!local() || what !== 'chat') return render();
   // streaming: patch the last message and stats, keep the composer and its focus alone
   const c = S.chat, l = $('#chat-list');
@@ -259,7 +371,7 @@ export function update(what) {
   const msgs = [...l.querySelectorAll('.msg')];
   if (msgs.length !== c.messages.length) return render();
   const follow = l.scrollHeight - l.scrollTop - l.clientHeight < 36;
-  l.lastElementChild.outerHTML = replyHtml(c.messages.at(-1));
+  l.lastElementChild.outerHTML = replyHtml(c.messages.at(-1), c.messages.length - 1);
   if (follow) l.scrollTop = l.scrollHeight;
   if (!c.busy) render();
 }
@@ -278,6 +390,8 @@ export function stopChat() {
 /** Clear the conversation: cancel the pending reply first (issue #83 — clearing used to leave it generating),
  *  then replace the conversation. The fresh object drops any buffered early events with it, and any staged file. */
 export function clearChat() {
+  destroy();
+  dropParked();
   stopChat();
   S.chat = { messages: [], busy: false, id: null, stats: null, early: [], attachments: [], caps: S.chat.caps, attachError: null };
   draft = '';
@@ -461,12 +575,54 @@ export async function summarize() {
 export const actions = {
   async 'chat-byok'() {
     if (S.chat.busy || target.state.kind === 'checking') return;
+    // A verified recheck or a return from navigation requires the same keyRef, URL and model
+    // in preview(). Retire the ticket immediately; only unsent text can survive that exact check.
+    let draft = null;
+    if (target.state.kind === 'verified' && !external.busy) {
+      draft = external.text ? {
+        keyRef: target.state.keyRef, baseUrl: target.state.baseUrl, model: target.state.model, text: external.text,
+        status: cautionStatus(external.status),
+      } : null;
+      parked = draft;
+      parkedEpoch++;
+    } else if (local() || target.state.kind === 'unavailable') {
+      draft = parked;
+    } else {
+      dropParked();
+    }
+    const revision = parkedEpoch;
+    forgetTurn();
+    const cleared = external;
     const pending = target.preview();
     render();
     await pending;
+    if (external !== cleared) return;
+    if (parkedEpoch === revision) {
+      if (sameParked(target.state, draft)) {
+        external.text = draft.text;
+        if (draft.status) external.status = draft.status;
+        dropParked();
+      } else if (target.state.kind !== 'unavailable') {
+        dropParked();
+      }
+    }
     if (!local() && el() && !el().hidden) render();
   },
-  'chat-local'() { target.local(); render(); },
+  async 'chat-summary-byok'(b) {
+    if (!local() || S.chat.busy || external.busy || target.state.kind === 'checking') return;
+    const m = S.chat.messages[Number(b?.dataset?.i)];
+    if (!m || m.role !== 'system' || typeof m.content !== 'string' || !m.content.trim()) return;
+    dropParked();
+    forgetTurn();
+    const cleared = external;
+    const pending = target.preview();
+    render();
+    await pending;
+    if (external !== cleared) return;
+    if (target.state.kind === 'verified') external.text = m.content;
+    if (!local() && el() && !el().hidden) render();
+  },
+  'chat-local'() { destroy(); dropParked(); render(); },
   async 'chat-send'(b) {
     if (!local()) return;
     if (S.chat.busy) return;

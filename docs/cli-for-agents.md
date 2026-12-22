@@ -255,14 +255,33 @@ flags take a `/`-style folder, for example `--library ~/Plinth`.
 
 **Instances: several models on one gateway (0.1.9).**
 
-    plinth instance create coder --model Qwen/Qwen3-0.6B-GGUF/main/Qwen3-0.6B-Q8_0.gguf --json   # a definition; starts nothing
-    plinth instance list --json                       # "stopped" until something starts it
-    plinth instance start coder --json                 # through the gateway, which owns the processes
-    curl -s localhost:17870/v1/chat/completions -H 'Content-Type: application/json' \
-      -d '{"model":"coder","messages":[{"role":"user","content":"hi"}]}'
-    plinth instance stop coder --json
-    plinth instance remove coder --json                # a running one is refused (exit 4): stop it first
+The models and a build of their engine must already be installed in the library (`plinth models list` and
+`plinth engine list`); `plinth instance create` writes definitions and installs or starts nothing. Create two
+definitions, start one instance-mode gateway and keep it running, then start both aliases in another terminal. All
+commands below use the same library: `--library <dir>` or `PLINTH_LIBRARY` when you set one, else the library the app
+uses — pass the same `--library` to `serve` and every `instance` command if you use a non-default library. A library
+has one such gateway, and starting one instance never stops another.
 
+    plinth instance create agent --model Qwen/Qwen3-0.6B-GGUF/main/Qwen3-0.6B-Q8_0.gguf --json       # definition only; starts nothing
+    plinth instance create translate --model Qwen/Qwen3-1.7B-GGUF/main/Qwen3-1.7B-Q8_0.gguf --json
+    plinth serve --instances                           # keep running; the gateway owns the instance processes
+    # in a second terminal (the same --library if you pass one):
+    plinth instance start agent --json
+    plinth instance start translate --json             # both run at once; neither stops the other
+    plinth instance list --json                       # state, port, alias and model_alias of each row
+    # set GATEWAY_URL to the base URL printed by `plinth serve --instances` (e.g. http://127.0.0.1:17870):
+    GATEWAY_URL='<gateway-url>'
+    curl -s "$GATEWAY_URL/v1/models"                    # every name /v1 routes: each alias and model_alias
+    curl -s "$GATEWAY_URL/v1/chat/completions" -H 'Content-Type: application/json' \
+      -d '{"model":"agent","messages":[{"role":"user","content":"hi"}]}'
+    curl -s "$GATEWAY_URL/v1/chat/completions" -H 'Content-Type: application/json' \
+      -d '{"model":"translate","messages":[{"role":"user","content":"hi"}]}'
+    plinth instance stop translate --json
+    plinth instance stop agent --json
+    plinth instance remove translate --json            # a running one is refused (exit 4): stop it first
+
+`GET /v1/models` lists every routed ID (each instance's `alias` and optional `model_alias`) and nothing else; put one
+of those names in `model` on `/v1/...` to route by name, or use `/i/<alias>/v1/...` to fix the instance by path.
 While a gateway answers, `create`, `remove` and `migrate` are commands to it and return only after it has rebuilt its
 routing map (`docs/instances-v1.md` §4.1), so a request naming the new id issued afterwards is routed, never
 `model_not_found`. With no gateway they write the files under `<library>/instances` and say that nothing routes until

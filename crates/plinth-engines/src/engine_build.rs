@@ -18,6 +18,8 @@ use crate::error::{Error, IoContext, Result};
 use crate::library::{utc_iso, Library};
 use crate::types::*;
 
+pub mod strata_pair;
+
 const ENGINE_JSON: &str = "engine.json";
 
 pub(crate) fn is_import_metadata_file(name: &str) -> bool {
@@ -48,6 +50,9 @@ struct EngineJson {
     /// field, which is what the legacy path is recognised from. Keeping the field optional keeps those records readable.
     #[serde(default)]
     manifest: Option<bool>,
+    /// Locator only. Managed use always requires the verified pair reader.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    strata_pair: Option<strata_pair::Pair>,
 }
 
 /// One file or folder to hardlink into the build folder.
@@ -90,6 +95,15 @@ pub(crate) fn installed_from_checked(dir: &Path) -> std::result::Result<Option<I
 
 fn installed_from_recovered(dir: &Path) -> Option<InstalledBuild> {
     let j: EngineJson = serde_json::from_slice(&std::fs::read(dir.join(ENGINE_JSON)).ok()?).ok()?;
+    if let Some(pair) = &j.strata_pair {
+        if dir.file_name()?.to_str()? != pair.directory() {
+            return None;
+        }
+    }
+    installed_record(dir, j)
+}
+
+fn installed_record(dir: &Path, j: EngineJson) -> Option<InstalledBuild> {
     let server_exe = dir.join(&j.server_exe);
     if !server_exe.is_file() {
         return None;
@@ -409,7 +423,20 @@ pub fn installed_builds(lib: &Library, engine: EngineId) -> Vec<InstalledBuild> 
     if engine == EngineId::LlamaCpp {
         return crate::llama_cpp::builds::installed(lib);
     }
-    let v: Vec<InstalledBuild> = candidate_build_dirs(lib, engine).into_iter().filter_map(|path| installed_from(&path)).collect();
+    let mut paths = candidate_build_dirs(lib, engine);
+    if engine == EngineId::Strata {
+        paths.extend(strata_pair::registered_dirs(lib));
+    }
+    let v: Vec<InstalledBuild> = paths
+        .into_iter()
+        .filter_map(|path| {
+            if path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with(strata_pair::PREFIX)) {
+                strata_pair::installed_registered(&path).ok()
+            } else {
+                installed_from(&path)
+            }
+        })
+        .collect();
     order_installed_builds(lib, engine, v)
 }
 
@@ -527,10 +554,22 @@ pub(crate) fn installed_builds_checked(lib: &Library, engine: EngineId, selected
     }
     let selected_name = selected.map(BuildRef::dir_name);
     let active_name = selected.is_none().then(|| crate::active::read(lib, engine)).flatten().map(|p| p.active);
+    let mut paths = candidate_build_dirs(lib, engine);
+    if engine == EngineId::Strata {
+        paths.extend(strata_pair::registered_dirs(lib));
+    }
     let mut v = Vec::new();
     let mut first_damage = None;
-    for path in candidate_build_dirs(lib, engine) {
-        match installed_from_checked(&path) {
+    for path in paths {
+        let pair = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(strata_pair::PREFIX));
+        let outcome = if pair {
+            strata_pair::installed_registered(&path)
+                .map(Some)
+                .map_err(|e| e.to_string())
+        } else {
+            installed_from_checked(&path)
+        };
+        match outcome {
             Ok(Some(b)) => v.push(b),
             Ok(None) => {}
             Err(why) => {
@@ -678,6 +717,7 @@ pub(crate) fn write_referenced(dest: &Path, meta: &BuildMeta, items: &[LinkItem]
         imported_from: Some(meta.imported_from.clone()),
         created_at: utc_iso(std::time::SystemTime::now()),
         manifest: Some(false),
+        strata_pair: None,
     };
     std::fs::create_dir_all(dest).at(dest)?;
     let path = dest.join(ENGINE_JSON);
@@ -713,6 +753,7 @@ pub fn write_engine_json(dir: &Path, meta: &BuildMeta, mode: InstallMode, manife
         imported_from: (mode != InstallMode::Downloaded).then(|| meta.imported_from.clone()),
         created_at: utc_iso(std::time::SystemTime::now()),
         manifest: Some(manifest),
+        strata_pair: None,
     };
     let path = dir.join(ENGINE_JSON);
     std::fs::create_dir_all(dir).at(dir)?;

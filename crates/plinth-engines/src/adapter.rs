@@ -158,6 +158,27 @@ pub trait EngineAdapter: Send + Sync {
     /// Checks that the model can run and says what preparation will do. Changes nothing.
     fn plan(&self, model: &ModelFiles, opts: &LaunchOptions) -> Result<PrepPlan>;
 
+    /// Whether a launch's requested device scope can actually use `backend` on `hw`. The
+    /// host may own a suitable card that the person excluded (CPU-only or another card was
+    /// selected); an installed conversion for that excluded GPU must not be preferred.
+    fn launch_can_use_backend(&self, hw: &HardwareFacts, opts: &LaunchOptions, backend: crate::types::Backend) -> bool {
+        use crate::hardware::Devices;
+        if opts.force_cpu {
+            return backend == crate::types::Backend::Cpu;
+        }
+        let requested = opts.tuning.devices.clone().unwrap_or(Devices::Auto);
+        let effective = match requested {
+            Devices::Cpu => return backend == crate::types::Backend::Cpu,
+            Devices::Auto => hw.clone(),
+            Devices::Cards(_) => {
+                let selected = hw.select_gpus(&requested, None);
+                let gpus = selected.indices.iter().filter_map(|i| hw.gpus.get(*i).cloned()).collect();
+                HardwareFacts { gpus, ..hw.clone() }
+            }
+        };
+        crate::install::usable_build(self.id(), &effective, backend)
+    }
+
     /// Plan against an installed backend for this PC. An explicitly selected build remains the caller's choice.
     fn plan_for_hardware(&self, model: &ModelFiles, opts: &LaunchOptions, hw: &HardwareFacts) -> Result<PrepPlan> {
         let mut plan = if opts.build.is_some() || !matches!(self.id(), EngineId::Strata | EngineId::Polystrata | EngineId::LlamaCpp) {
@@ -165,11 +186,19 @@ pub trait EngineAdapter: Send + Sync {
         } else {
             // An unpinned Strata model may already have converted files for an older build on a compatible
             // backend (for example CUDA 12 next to a recommended CUDA 13 build). Give the adapter's
-            // ready-build selection a chance to reuse that conversion before narrowing to the recommended backend.
-            let reuse = (self.id() == EngineId::Strata)
-                .then(|| self.plan(model, opts))
-                .transpose()?
-                .filter(|p| crate::install::usable_build(self.id(), hw, p.build.build.backend) && p.derived.as_ref().is_none_or(|d| d.state == "ready"));
+            // ready-build selection a chance to reuse that conversion before narrowing to the recommended
+            // backend. A failure while probing one arbitrary build (for example the newest build lacks
+            // its control/Python) must not block the normal hardware-specific plan below; explicit and
+            // active selections never enter this branch, and the final plan still validates the model.
+            let reuse = if self.id() == EngineId::Strata {
+                match self.plan(model, opts) {
+                    Ok(p) if self.launch_can_use_backend(hw, opts, p.build.build.backend)
+                        && p.derived.as_ref().is_none_or(|d| d.state == "ready") => Some(p),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             if let Some(plan) = reuse {
                 plan
             } else if let Some(wanted) = self.recommend_build(hw) {
