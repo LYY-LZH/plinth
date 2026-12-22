@@ -198,6 +198,8 @@ pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(not(test))]
     let builder = builder.plugin(crate::custom_engine_binding_menu::plugin());
+    #[cfg(all(windows, not(test)))]
+    let builder = builder.plugin(byok::listing_lifecycle());
     let built = builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())

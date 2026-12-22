@@ -200,6 +200,85 @@ fn check_files(
     Ok(())
 }
 
+// A matching CAS entry does not replace an approved in-place import. The
+// library resolver has just returned the named source. Require the same
+// registration and physical files captured and locked by this preparation.
+fn check_strata_reference(
+    store: &InstanceStore,
+    inst: &Instance,
+    p: &crate::contract::Prepared,
+    proof: Option<&ContentProof>,
+    source: &Path,
+) -> Result<(), String> {
+    use plinth_runtime::library::{import_sidecar, IMPORT_SIDECAR};
+
+    let lib = store.library();
+    let (folder, rel) = crate::manage::model_folder(lib, &inst.model.library_id);
+    let record = folder.join(IMPORT_SIDECAR);
+    if p.model.format != crate::contract::ModelFormat::Gguf
+        || p.model.files.len() != 1
+        || p.artifacts.get("strata/import-record") != Some(&record)
+        || folder.join(&rel).try_exists().map_err(detail)?
+        || source.canonicalize().map_err(detail)?
+            .starts_with(lib.root().canonicalize().map_err(detail)?)
+    {
+        return Err("the selected Strata file is not an unshadowed in-place import".into());
+    }
+    let proof = proof.ok_or("missing Strata import proof")?;
+    // check_prepared checks every model lock and stamp below. The import
+    // record is an additional input, including on the direct GGUF route.
+    if !proof.files.iter().any(|file| file.source == source) {
+        return Err("missing captured Strata source".into());
+    }
+    let captured = proof.files.iter().find(|file| file.source == record)
+        .ok_or("missing captured Strata import record")?;
+    captured.recheck(&record)?;
+    let side = import_sidecar(&folder).ok_or("missing Strata import record")?;
+    let mut rows = side.referenced.iter().filter(|r| r.path == rel);
+    let row = rows.next().ok_or("unregistered Strata source")?;
+    if side.schema != 1
+        || rows.next().is_some()
+        || row.absolute != source
+        || side.source_folder.join(&rel) != source
+        || row.size != inst.model.size_bytes
+        || Some(&row.sha256) != inst.model.sha256.as_ref()
+    {
+        return Err("the selected Strata import binding changed".into());
+    }
+    Ok(())
+}
+
+// A library-local name must still be a hard link to the resolved blob.
+fn publication_model(
+    store: &InstanceStore,
+    inst: &Instance,
+    prepared: &crate::contract::Prepared,
+    proof: Option<&ContentProof>,
+) -> Result<crate::instances::ModelIdentity, String> {
+    let mut model = resolve_model_identity(store.library(), &inst.model, &crate::adapter::NoProgress)
+        .map_err(|e| e.message)?;
+    if inst.engine.id == crate::EngineId::Strata
+        && model.source == crate::instances::IdentitySource::ContentStore
+        && prepared.model.first() != Some(&model.path)
+    {
+        let named = crate::manage::resolve_model(store.library(), &inst.model.library_id)
+            .map_err(|e| e.message)?;
+        if prepared.model.first() != Some(&named) {
+            return Err("the selected Strata library path changed".into());
+        }
+        if !named.starts_with(store.library().root()) {
+            check_strata_reference(store, inst, prepared, proof, &named)?;
+            model.source = crate::instances::IdentitySource::LibraryFile;
+        } else if plinth_runtime::filelock::identity_of(&named).map_err(detail)?
+            != plinth_runtime::filelock::identity_of(&model.path).map_err(detail)?
+        {
+            return Err("the selected Strata file no longer names the stored weights".into());
+        }
+        model.path = named;
+    }
+    Ok(model)
+}
+
 fn check_prepared(
     store: &InstanceStore,
     inst: &Instance,
@@ -207,7 +286,29 @@ fn check_prepared(
     id: &LaunchIdentity,
     proof: Option<&ContentProof>,
 ) -> Result<(), String> {
-    let p = &launch.prepared;
+    check_prepared_fields(
+        store,
+        inst,
+        id,
+        &launch.engine.manifest().engine_id,
+        launch.preset.id,
+        &launch.prepared,
+        &launch.locks,
+        proof,
+    )
+}
+
+fn check_prepared_fields(
+    store: &InstanceStore,
+    inst: &Instance,
+    id: &LaunchIdentity,
+    manifest_engine: &crate::contract::EngineKey,
+    preset_id: crate::types::PresetId,
+    prepared: &crate::contract::Prepared,
+    locks: &[crate::runner::FileLock],
+    proof: Option<&ContentProof>,
+) -> Result<(), String> {
+    let p = prepared;
     let b = &p.build;
     let o = &p.options;
     let build = &id.build;
@@ -218,7 +319,7 @@ fn check_prepared(
             .ok_or("missing build directory")?,
     );
     if b.engine_id.as_engine_id() != Some(build.id)
-        || b.engine_id != launch.engine.manifest().engine_id
+        || &b.engine_id != manifest_engine
         || Some(&b.version) != build.version.as_ref()
         || Some(b.backend) != build.backend
         || b.commit != build.commit
@@ -227,7 +328,7 @@ fn check_prepared(
         || o.build
             .as_ref()
             .is_some_and(|r| Some(r) != build.configured_build().as_ref())
-        || EffectiveLaunch::from_options(id.effective.profile.clone(), launch.preset.id, o)
+        || EffectiveLaunch::from_options(id.effective.profile.clone(), preset_id, o)
             != id.effective
     {
         return Err("prepared build or launch parameters changed".into());
@@ -235,32 +336,50 @@ fn check_prepared(
     // Resolve through the registry's model policy, including content-store
     // blobs and in-place imports. Equal bytes in another library are not a
     // substitute for the selected row and its actual locked input.
-    let model = resolve_model_identity(store.library(), &inst.model, &crate::adapter::NoProgress)
-        .map_err(|e| e.message)?;
+    let model = publication_model(store, inst, p, proof)?;
     let first = p.model.files.first().ok_or("missing prepared model")?;
-    if model.path.canonicalize().map_err(detail)? != first.canonicalize().map_err(detail)?
-        || model.sha256 != id.shards[0].sha256
-    {
+    // A library row can be a hard link to the CAS blob. Require the same
+    // physical file, not just a matching digest at a different path.
+    let same_path = model.path.canonicalize().map_err(detail)? == first.canonicalize().map_err(detail)?;
+    let same_input = same_path || (build.id == crate::EngineId::Basalt
+        && model.source == crate::instances::model::IdentitySource::ContentStore
+        && crate::manage::resolve_model(store.library(), &inst.model.library_id)
+            .map_err(|e| e.message)?.canonicalize().map_err(detail)? == first.canonicalize().map_err(detail)?
+        && plinth_runtime::filelock::identity_of(&model.path).map_err(detail)?
+            == plinth_runtime::filelock::identity_of(first).map_err(detail)?);
+    if !same_input || model.sha256 != id.shards[0].sha256 {
         return Err("prepared model differs from the selected library entry".into());
     }
+    // Basalt converts the selected projector into the pack. It is an input even though
+    // the serving command has no separate mmproj artifact.
+    let native_basalt = build.id == crate::EngineId::Basalt
+        && p.model.format == crate::contract::ModelFormat::BasaltPack;
+    let basalt_projector = match (build.id, &o.mmproj) {
+        (crate::EngineId::Basalt, Some(MmprojChoice::File(path))) if !native_basalt => Some(path),
+        _ => None,
+    };
     let inputs = p
         .model
         .files
         .iter()
+        .chain(p.artifacts.get("strata/import-record").filter(|_| build.id == crate::EngineId::Strata))
         .chain(&p.model.companions)
         .chain(o.draft_model.iter())
         .chain(o.ple_gguf.iter())
-        .chain(p.artifacts.get("mmproj"));
+        .chain(p.artifacts.get("mmproj"))
+        .chain(basalt_projector);
     for path in inputs {
         let file_id = plinth_runtime::filelock::identity_of(path).map_err(detail)?;
-        if !launch.locks.iter().any(|lock| {
+        if !locks.iter().any(|lock| {
             lock.identity() == file_id && lock.kind() == plinth_runtime::filelock::LockKind::Start
         }) {
             return Err("a prepared input has no start lock".into());
         }
     }
     match (&id.vision, &o.mmproj) {
-        (Vision::Auto(_), None) | (Vision::Off, Some(MmprojChoice::Off)) => {}
+        (Vision::Auto(None), Some(MmprojChoice::File(_))) if native_basalt && id.vision_override => {}
+        (Vision::Auto(_), None) if !native_basalt || !id.vision_override => {}
+        (Vision::Off, Some(MmprojChoice::Off)) => {}
         (Vision::File(f), Some(MmprojChoice::File(path))) => {
             if p.artifacts.get("mmproj").is_some_and(|used| used != path) {
                 return Err("the prepared projector replaced the explicit file".into());
@@ -301,7 +420,7 @@ fn check_prepared(
         check_files(&draft.shards, &id.draft, proof)?;
         for path in &draft.shards {
             let file_id = plinth_runtime::filelock::identity_of(path).map_err(detail)?;
-            if !launch.locks.iter().any(|l| l.identity() == file_id
+            if !locks.iter().any(|l| l.identity() == file_id
                 && l.kind() == plinth_runtime::filelock::LockKind::Start) {
                 return Err("unlocked draft shard".into());
             }
@@ -319,6 +438,49 @@ fn check_prepared(
                 stamp,
                 proof,
             )?;
+        }
+    }
+    Ok(())
+}
+
+/// Recheck a planned launch after the registry's lifecycle lock is held and before its runner may
+/// spawn anything: the prepared files and, for Basalt, the complete approved input identity as it
+/// resolves now (model shards plus the explicit vision choice). A change while waiting for the lock
+/// is refused; nothing is started and no existing instance is replaced.
+pub(in crate::instances) fn check_planned_under_lock(
+    store: &InstanceStore,
+    planned: &Definition,
+    manifest_engine: &crate::contract::EngineKey,
+    preset_id: crate::types::PresetId,
+    prepared: &crate::contract::Prepared,
+    locks: &[crate::runner::FileLock],
+    proof: Option<&ContentProof>,
+) -> Result<(), String> {
+    let inst = planned.instance();
+    let id = planned.identity().ok_or("planned launch has no identity")?;
+    check_prepared_fields(store, inst, id, manifest_engine, preset_id, prepared, locks, proof)?;
+    if inst.engine.id == crate::types::EngineId::Basalt {
+        let approved = planned
+            .approved_inputs()
+            .ok_or("planned launch has no approved inputs")?;
+        let model = crate::types::ModelFiles {
+            name: prepared.model.name.clone(),
+            shards: prepared.model.files.clone(),
+            total_bytes: prepared.model.total_bytes,
+            facts: Default::default(),
+            companions: prepared.model.companions.clone(),
+        };
+        let now = if prepared.model.format == crate::contract::ModelFormat::BasaltPack {
+            crate::qwen4::input_identity(store.library(), &model)
+        } else {
+            crate::qwen4::basalt_input_identity_now(
+                store.library(),
+                &model,
+                prepared.options.mmproj.as_ref(),
+            )
+        };
+        if !now.approvable() || now.id != approved {
+            return Err("approved inputs changed or are not hashed".into());
         }
     }
     Ok(())
@@ -477,7 +639,7 @@ impl LiveGeneration<'_> {
                 ready_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default().as_millis() as i64,
             };
-            adopted = host.adopt_confirmed(registry, info, expected, runner, token, pid)
+            adopted = host.adopt_confirmed(registry, info, expected, runner, token, pid, None)
                 .map(|generation| crate::host::AdoptedRun {
                     generation, alias, runner_generation: token.generation, runner_id: token.runner_id,
                 });
@@ -649,6 +811,91 @@ impl PublishedLaunch {
         Self::start_checked(registry, expected, launch, identity, approved, now, Some(registered)).await
     }
 
+    /// Use the token returned by registration for a temporary, explicitly approved session
+    /// route (for example the desktop Basalt approval page). The real `InputIdentity` produced
+    /// by `prepare_approved` is required; no synthetic approval is manufactured here.
+    pub async fn start_approved_session(
+        registry: &InstanceRegistry,
+        registered: crate::runner::RunnerToken,
+        expected: &Instance,
+        launch: InstanceLaunch,
+        identity: LaunchIdentity,
+        approved: &InputIdentity,
+        now: &InputIdentity,
+    ) -> Result<Self, ManageError> {
+        if expected.engine.id != crate::EngineId::Basalt {
+            return Err(ManageError::new(409, Code::InstanceInvalid, "expected an approved Basalt session"));
+        }
+        Self::start_checked(registry, expected, launch, identity, approved, now, Some(registered)).await
+    }
+
+    /// Publish an already committed, verified temporary publication on this host. Every
+    /// endpoint use stays inside the final generation guard, so a stale or recreated runner
+    /// cannot be adopted, even when its numeric generation repeats.
+    pub fn adopt_live(
+        registry: &InstanceRegistry,
+        token: crate::runner::RunnerToken,
+        host: &Arc<crate::host::EngineHost>,
+        expected: Option<u64>,
+        alias: &str,
+        launch: &InstanceLaunch,
+        fresh: &LaunchIdentity,
+        approved: &InputIdentity,
+        now: &InputIdentity,
+    ) -> Option<crate::host::AdoptedRun> {
+        let proof = registry.store().publications.current(alias)?;
+        let session = proof.session.as_ref()?;
+        if fresh.build.id != crate::EngineId::Basalt
+            || proof.planned.instance().engine.id != crate::EngineId::Basalt
+            || !session.ptr_eq(&host.approved_session(registry)?)
+        {
+            return None;
+        }
+        let options = launch.prepared.options.clone();
+        let runner = proof.runner.upgrade()?;
+        let actual = crate::runner::RunnerToken { runner_id: runner.id(), generation: proof.generation };
+        if actual != token || !proof.recorded || proof.committed.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let live = LiveGeneration { registry, publication: Arc::downgrade(&proof) };
+        let build = fresh.build.configured_build()?;
+        let model_path = launch.prepared.model.first()?.to_owned();
+        let hardware = proof.session_hardware.clone()?;
+        let alias_name = proof.planned.instance().alias.clone();
+        let mut adopted = None;
+        live.consume(launch, fresh, approved, now, |pid, port| {
+            let info = crate::host::RunInfo {
+                engine: fresh.build.id,
+                build,
+                commit: fresh.build.commit.clone(),
+                model_name: launch.prepared.model.name.clone(),
+                model_library_id: Some(proof.planned.instance().model.library_id.clone()),
+                model_path,
+                options,
+                preset: launch.preset.id,
+                hardware,
+                origin: crate::host::LoadOrigin::Manual,
+                port,
+                alias: alias_name.clone(),
+                instance: String::new(),
+                generation: 0,
+                ready_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as i64,
+            };
+            adopted = host.adopt_confirmed(registry, info, expected, runner, token, pid, Some(session)).map(
+                |generation| crate::host::AdoptedRun {
+                    generation,
+                    alias: alias_name,
+                    runner_generation: token.generation,
+                    runner_id: token.runner_id,
+                },
+            );
+        })?;
+        adopted
+    }
+
     /// Preflight a replacement while the resident and the new input locks are
     /// still held. The actual start repeats these checks under its own token.
     pub fn check_workbench(
@@ -698,6 +945,7 @@ impl PublishedLaunch {
         .await
         .map_err(|e| invalid(detail(e)))?
         .map_err(invalid)?;
+        let content = launch.content.take();
         let (_, receipt) = registry
             .start_with_plan(
                 &expected.alias,
@@ -705,6 +953,7 @@ impl PublishedLaunch {
                 Some(expected),
                 Some(planned),
                 session,
+                content.as_ref(),
             )
             .await?;
         receipt.ok_or_else(|| invalid("the runner did not publish this launch".into()))

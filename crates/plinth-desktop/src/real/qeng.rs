@@ -240,6 +240,50 @@ fn identity_now_with_ple(lib: &EngLibrary, model: &ModelFiles, ple: Option<&Path
     plinth_engines::qwen4::identity_now_with_ple(lib, model, ple).map_err(|e| errors::from_engines(&e))
 }
 
+/// Whether this Basalt model is a GGUF conversion (whose approval includes the resolved vision
+/// choice) rather than a native `.basalt` pack (which reads no separate projector).
+fn basalt_conversion(model: &ModelFiles) -> bool {
+    !plinth_engines::basalt::native_pack::is_basalt_pack(model)
+}
+
+/// Use the same row for planning, conversion, readiness and launch. An unreadable
+/// explicit choice must not turn into automatic projector discovery.
+fn basalt_vision_choice(
+    lib: &EngLibrary, engine: EngineId, model: &ModelFiles, model_id: Option<&str>,
+) -> Result<Option<plinth_engines::MmprojChoice>, UiErr> {
+    if engine != EngineId::Basalt || !basalt_conversion(model) {
+        return Ok(None);
+    }
+    // Commit-pinned plans can arrive without the row id. Resolve the same path
+    // as launch, while always giving an explicitly selected row priority.
+    let inferred = model_id.is_none().then(|| library_model_id(lib, lib.root(), model.first())).flatten();
+    match model_id.or(inferred.as_deref()) {
+        Some(id) => plinth_engines::modelmeta::vision_choice(lib, id).map_err(|e| UiErr::of(e.coded())),
+        None => Ok(None),
+    }
+}
+
+/// The approval identity for one engine: Strata's PLE table is handled by its callers; a Basalt
+/// GGUF conversion binds the actual resolved vision choice; every other engine keeps the ordinary
+/// model-file identity.
+fn identity_now_for_engine(lib: &EngLibrary, model: &ModelFiles, engine: EngineId, choice: Option<&plinth_engines::MmprojChoice>) -> Result<plinth_engines::types::InputIdentity, UiErr> {
+    if engine == EngineId::Basalt && basalt_conversion(model) {
+        Ok(plinth_engines::qwen4::basalt_input_identity(lib, model, choice))
+    } else {
+        identity_now(lib, model)
+    }
+}
+
+/// Like [`identity_now_for_engine`] for a start/prepare check: reads the selected projector's bytes
+/// in full so a same-size/same-time replacement cannot keep an old approved digest.
+fn identity_now_verified_for_engine(lib: &EngLibrary, model: &ModelFiles, engine: EngineId, choice: Option<&plinth_engines::MmprojChoice>) -> Result<plinth_engines::types::InputIdentity, UiErr> {
+    if engine == EngineId::Basalt && basalt_conversion(model) {
+        Ok(plinth_engines::qwen4::basalt_input_identity_now(lib, model, choice))
+    } else {
+        identity_now(lib, model)
+    }
+}
+
 fn ple_ui_err(id: &str, e: plinth_engines::manage::ManageError) -> UiErr {
     let mut coded = e.coded();
     if coded.code == Code::StrataNoPleSource {
@@ -416,10 +460,11 @@ pub fn hold_to_approved_for_model(root: &Path, model_path: &Path, engine: Engine
     let lib = EngLibrary::new(root);
     let ple = if engine == EngineId::Strata { saved_ple_with_model(&lib, root, model_path, engine, model_id)? } else { None };
     let model = model_files_for_launch(model_path, engine, ple.as_deref())?;
+    let choice = basalt_vision_choice(&lib, engine, &model, model_id)?;
     let now = if engine == EngineId::Strata {
         identity_now_with_ple(&lib, &model, ple.as_deref())?
     } else {
-        identity_now(&lib, &model)?
+        identity_now_verified_for_engine(&lib, &model, engine, choice.as_ref())?
     };
     plinth_engines::qwen4::hold_to_approved(approved, Some(&now), &model).map_err(|e| errors::from_engines(&e))
 }
@@ -435,10 +480,16 @@ pub fn hold_to_approved_with_ple(root: &Path, model_path: &Path, ple: Option<&Pa
 /// Holds a start's approved files to what the started engine actually reads: Strata's GGUF route uses its
 /// resolved PLE choice in the approval identity; every other engine keeps the ordinary model identity.
 pub fn hold_to_approved_for_start(root: &Path, model_path: &Path, engine: EngineId, ple: Option<&Path>, approved: Option<&plinth_engines::types::InputIdentity>) -> Result<(), UiErr> {
+    hold_to_approved_for_start_with_model(root, model_path, engine, ple, None, approved)
+}
+
+/// [`hold_to_approved_for_start`] with the exact library row id so a Basalt conversion's saved
+/// vision choice is resolved for this start, not guessed from an unrelated model id.
+pub fn hold_to_approved_for_start_with_model(root: &Path, model_path: &Path, engine: EngineId, ple: Option<&Path>, model_id: Option<&str>, approved: Option<&plinth_engines::types::InputIdentity>) -> Result<(), UiErr> {
     if engine == EngineId::Strata {
         hold_to_approved_with_ple(root, model_path, ple, approved)
     } else {
-        hold_to_approved_for_engine(root, model_path, engine, approved)
+        hold_to_approved_for_model(root, model_path, engine, model_id, approved)
     }
 }
 
@@ -593,8 +644,17 @@ pub fn plan_blocking_for_model_with_build(app: &App, root: &Path, id: EngineId, 
     // Resolve the explicit PLE choice before opening the model: for a Strata GGUF with a proven missing last PLE
     // piece the model opens through that choice, and the choice is part of the approval identity below.
     let mut ple_opts = ple_options_with_model(&lib, root, model_path, model_id, a.side_inputs())?;
-    ple_opts.build = if strata_default { None } else { chosen.as_ref().map(|b| b.build.clone()) };
+ple_opts.build = if strata_default { None } else { chosen.as_ref().map(|b| b.build.clone()) };
     let model = model_files_for_launch(model_path, id, ple_opts.ple_gguf.as_deref())?;
+    if id == EngineId::Basalt && basalt_conversion(&model) {
+        ple_opts.mmproj = basalt_vision_choice(&lib, id, &model, model_id)?;
+        // The vision choice is part of the approval identity: read the projector once before the
+        // plan is shown so the identity is of content, never an unapprovable preview.
+        let pairing = plinth_engines::vision::resolve(model.first(), ple_opts.mmproj.as_ref());
+        if let Some(projector) = pairing.file.as_deref() {
+            plinth_engines::model_digest::refresh(&lib, "the vision projector", projector, sink).map_err(|e| errors::from_engines(&e))?;
+        }
+    }
     let strata_native = model_path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("strata"));
     let sup = a.probe_model(&model, facts);
     if sup.level == SupportLevel::Unsupported {
@@ -693,7 +753,7 @@ pub fn plan_blocking_for_model_with_build(app: &App, root: &Path, id: EngineId, 
     let inputs = if id == EngineId::Strata {
         identity_now_with_ple(&lib, &model, ple_opts.ple_gguf.as_deref())?
     } else {
-        identity_now(&lib, &model)?
+        identity_now_for_engine(&lib, &model, id, ple_opts.mmproj.as_ref())?
     };
     if !installed.is_empty() {
         let plan: PrepPlan = a.plan_for_hardware(&model, &ple_opts, facts).map_err(|e| errors::from_engines(&e))?;
@@ -1189,7 +1249,7 @@ pub(crate) fn prepare_step_for_model_with_build(
 ) -> Result<bool, plinth_engines::Error> {
     let a = make(app, root, id).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
     let lib = EngLibrary::new(root);
-    let selection = plinth_engines::engine_build::selected_build_state(&lib, id, build);
+let selection = plinth_engines::engine_build::selected_build_state(&lib, id, build);
     if selection.build.is_none() && (build.is_some() || !selection.active_absent) {
         return Err(plinth_engines::Error::NoBuild { engine: label(id).into() });
     }
@@ -1199,6 +1259,8 @@ pub(crate) fn prepare_step_for_model_with_build(
         .map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
     ple_opts.build = if strata_default { None } else { chosen.as_ref().map(|b| b.build.clone()) };
     let model = model_files_for_launch(model_path, id, ple_opts.ple_gguf.as_deref()).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
+    ple_opts.mmproj = basalt_vision_choice(&lib, id, &model, model_id)
+        .map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
     let plan = a.plan_for_hardware(&model, &ple_opts, facts)?;
     // The files must be the ones the user approved, by content. A file Plinth holds no digest for (it changed since it was read) is
     // read once (the sink shows the file and its size), and its digest is then compared with the approved one. The plan is not used
@@ -1385,7 +1447,7 @@ pub fn ready_or_explain_for_model(app: &App, root: &Path, id: EngineId, model_pa
 pub fn ready_or_explain_for_model_with_build(app: &App, root: &Path, id: EngineId, model_path: &Path, model_id: Option<&str>, build: Option<&plinth_engines::BuildRef>, facts: &HardwareFacts, profile: Option<&str>) -> Result<Vec<String>, UiErr> {
     let a = make(app, root, id)?;
     let lib = EngLibrary::new(root);
-    let ModelBuildSelection { chosen, strata_unpinned: strata_default } = selected_installed_state(&lib, id, build)?;
+let ModelBuildSelection { chosen, strata_unpinned: strata_default } = selected_installed_state(&lib, id, build)?;
     let mut ple_opts = ple_options_for_profile_with_model(&lib, root, model_path, model_id, a.side_inputs(), profile)?;
     ple_opts.build = if strata_default { None } else { chosen.as_ref().map(|b| b.build.clone()) };
     let model = model_files_for_launch(model_path, id, ple_opts.ple_gguf.as_deref())?;
@@ -1396,6 +1458,7 @@ pub fn ready_or_explain_for_model_with_build(app: &App, root: &Path, id: EngineI
         return Err(ui(Code::QengNotInstalled, &[("engine", json!(label(id)))], &[errors::GO_PREPARE]));
     }
     super::launch_check::specialist(a.as_ref(), facts)?;
+    ple_opts.mmproj = basalt_vision_choice(&lib, id, &model, model_id)?;
     let plan = a.plan_for_hardware(&model, &ple_opts, facts).map_err(|e| errors::from_engines(&e))?;
     if let Some(d) = &plan.derived {
         if d.state != "ready" {
@@ -3053,6 +3116,71 @@ mod ple_step_b_desktop_tests {
     }
 
     #[test]
+    fn strata_unpinned_plan_reuses_ready_conversion_on_another_compatible_backend() {
+        let fx = fixture("mixed");
+        ModelStore::new(&fx.lib).set_ple_gguf(&fx.model_id, Some(&fx.ple_id)).unwrap();
+        // Move the build that owns the ready conversion to CUDA 12.
+        let old = fx.root.join("engines/strata/0.1.74-cuda13");
+        let old12 = fx.root.join("engines/strata/0.1.74-cuda12");
+        std::fs::rename(&old, &old12).unwrap();
+        let mut record: Value = serde_json::from_slice(&std::fs::read(old12.join("engine.json")).unwrap()).unwrap();
+        record["backend"] = json!("cuda12");
+        std::fs::write(old12.join("engine.json"), record.to_string()).unwrap();
+        stamp_derived(&fx.root, &fx.main);
+
+        // A newer CUDA 13 build is installed but has no conversion for this model.
+        let new_dir = fx.root.join("engines/strata/0.1.75-cuda13");
+        std::fs::create_dir_all(&new_dir).unwrap();
+        std::fs::write(new_dir.join("strata-q4-lite.exe"), b"exe").unwrap();
+        let mut record: Value = serde_json::from_slice(&std::fs::read(old12.join("engine.json")).unwrap()).unwrap();
+        record["version"] = json!("0.1.75");
+        record["backend"] = json!("cuda13");
+        std::fs::write(new_dir.join("engine.json"), record.to_string()).unwrap();
+        std::fs::write(new_dir.join("derived-identity.json"), json!({ "control_version": "strata-control 0.1.75" }).to_string()).unwrap();
+        assert_eq!(
+            plinth_engines::engine_build::installed_builds(&fx.lib, EngineId::Strata).iter().map(|b| (b.build.version.as_str(), b.build.backend)).collect::<Vec<_>>(),
+            vec![("0.1.75", plinth_engines::Backend::Cuda13), ("0.1.74", plinth_engines::Backend::Cuda12)],
+            "CUDA 13 is recommended and newest, while only CUDA 12 has a ready conversion"
+        );
+        let app = Arc::new(App::for_test(&fx.root));
+
+        // No pin and no active pointer: the compatible CUDA 12 conversion is reused instead of planning a new CUDA 13 conversion.
+        let q = plan_blocking_for_model_with_build(&app, &fx.root, EngineId::Strata, &fx.main, Some(&fx.model_id), None, &hw(), None, &plinth_engines::NoProgress)
+            .unwrap_or_else(|u| panic!("{}", u.plain()));
+        assert_eq!(q.json["selected_build"]["version"], "0.1.74", "{}", q.json);
+        assert_eq!(q.json["selected_build"]["backend"], "cuda12", "{}", q.json);
+        assert!(!q.needs_prepare && q.big.write_bytes == 0, "the ready CUDA 12 conversion needs no preparation: {}", q.json);
+        let warnings = q.json["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
+        assert!(warnings.contains("0.1.75") && warnings.contains("0.1.74"), "the cross-backend reuse is explained: {warnings}");
+        ready_or_explain_for_model_with_build(&app, &fx.root, EngineId::Strata, &fx.main, Some(&fx.model_id), None, &hw(), None)
+            .unwrap_or_else(|u| panic!("the ready CUDA 12 build is usable without conversion: {}", u.plain()));
+
+        // An explicit newer CUDA 13 build still pins exactly and asks for its missing conversion.
+        let newer = plinth_engines::BuildRef { engine: EngineId::Strata, version: "0.1.75".into(), backend: plinth_engines::Backend::Cuda13 };
+        let explicit = plan_blocking_for_model_with_build(&app, &fx.root, EngineId::Strata, &fx.main, Some(&fx.model_id), Some(&newer), &hw(), None, &plinth_engines::NoProgress)
+            .unwrap_or_else(|u| panic!("{}", u.plain()));
+        assert_eq!(explicit.json["selected_build"]["backend"], "cuda13", "{}", explicit.json);
+        assert!(explicit.needs_prepare, "an explicit CUDA 13 build plans its missing conversion: {}", explicit.json);
+        let err = match ready_or_explain_for_model_with_build(&app, &fx.root, EngineId::Strata, &fx.main, Some(&fx.model_id), Some(&newer), &hw(), None) {
+            Ok(_) => panic!("an explicit CUDA 13 build must require conversion"),
+            Err(err) => err,
+        };
+        assert_eq!(err.coded.code, Code::QengNeedsConvert, "{}", err.plain());
+
+        // An active pointer to the newer CUDA 13 build is also an exact pin and never falls back to the ready CUDA 12 files.
+        plinth_engines::active::write(&fx.lib, EngineId::Strata, "0.1.75-cuda13", Some("0.1.74-cuda12"), "mixed backend active pin").unwrap();
+        let active = plan_blocking_for_model_with_build(&app, &fx.root, EngineId::Strata, &fx.main, Some(&fx.model_id), None, &hw(), None, &plinth_engines::NoProgress)
+            .unwrap_or_else(|u| panic!("{}", u.plain()));
+        assert_eq!(active.json["selected_build"]["backend"], "cuda13", "{}", active.json);
+        assert!(active.needs_prepare, "the active CUDA 13 build's conversion is not silently skipped: {}", active.json);
+        let err = match ready_or_explain_for_model_with_build(&app, &fx.root, EngineId::Strata, &fx.main, Some(&fx.model_id), None, &hw(), None) {
+            Ok(_) => panic!("the active CUDA 13 build must require conversion"),
+            Err(err) => err,
+        };
+        assert_eq!(err.coded.code, Code::QengNeedsConvert, "{}", err.plain());
+    }
+
+    #[test]
     fn a_proven_missing_last_ple_shard_is_planned_prepared_read_back_and_started_by_strata() {
         let fx = fixture("a");
         let side = plinth_engines::adapter::SideInputs::for_engine(EngineId::Strata);
@@ -3291,7 +3419,13 @@ mod ple_step_b_desktop_tests {
                 let app = Arc::new(App::for_test(&root));
                 let q = plan_blocking(&app, &root, engine, &model, &hw(), None, &plinth_engines::NoProgress)
                     .unwrap_or_else(|u| panic!("{engine:?} with_ple={with_ple} plans: {}", u.plain()));
-                assert_eq!(approved_inputs(&json!({ "q4": q.json.clone() })).unwrap(), ordinary, "{engine:?} with_ple={with_ple}: {}", q.json);
+                // A Basalt GGUF conversion additionally fixes its resolved vision choice (none here).
+                let expected_identity = if engine == EngineId::Basalt {
+                    identity_now_for_engine(&lib, &m, engine, None).unwrap()
+                } else {
+                    ordinary.clone()
+                };
+                assert_eq!(approved_inputs(&json!({ "q4": q.json.clone() })).unwrap(), expected_identity, "{engine:?} with_ple={with_ple}: {}", q.json);
                 assert!(q.json["ple_table"].is_null(), "{engine:?} with_ple={with_ple} must not resolve a Strata PLE table");
                 let approved = check_approvable(&json!({ "q4": q.json.clone() }), "Qwen4").unwrap_or_else(|u| panic!("{engine:?}: {}", u.plain()));
                 hold_to_approved_for_engine(&root, &model, engine, Some(&approved))

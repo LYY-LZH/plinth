@@ -437,6 +437,37 @@ pub struct LaunchIdentity {
 }
 
 impl LaunchIdentity {
+    // Hub rows count one weight entry and the bytes of every manifest member.
+    // Keep the launch shards (including PLE) separate from that inventory.
+    fn matches_native_hub_row(&self, model: &super::ModelRef) -> bool {
+        let mut parts = model.library_id.splitn(4, '/');
+        let (Some(rev), Some(weight)) = (parts.nth(2), parts.next()) else {
+            return false;
+        };
+        if self.build.id != crate::EngineId::Strata || model.shards != 1
+            || plinth_runtime::library::native_hub_commit(Path::new(rev)).is_none()
+            || !rev.ends_with(&plinth_core::hash::sha256_bytes(weight.as_bytes())[..16])
+            || !crate::qwen4::is_strata_native(Path::new(weight))
+            || Path::new(weight).file_stem().and_then(|s| s.to_str()) != Some(&model.name)
+        {
+            return false;
+        }
+        let Artifacts::Derived { files, .. } = &self.artifacts else { return false };
+        let base = &model.library_id[..model.library_id.len() - weight.len()];
+        let mut inventory = files.iter().filter_map(|(role, f)| {
+            role.strip_prefix("strata/hub/").map(|rel| (rel, f))
+        });
+        files.contains_key("strata/hub-manifest")
+            && inventory.try_fold(0u64, |n, (rel, f)| {
+                (f.path.strip_prefix(base) == Some(rel)).then_some(())?;
+                n.checked_add(f.size_bytes)
+            }) == Some(model.size_bytes)
+            && self.shards.iter().all(|f| {
+                f.path.strip_prefix(base).and_then(|rel| files.get(&format!("strata/hub/{rel}")))
+                    .is_some_and(|entry| entry == f)
+            })
+    }
+
     fn validate(&self, instance: &Instance) -> Result<(), String> {
         let selected = &instance.engine;
         if !self.build.has_build_selected()
@@ -506,10 +537,15 @@ impl LaunchIdentity {
             .shards
             .iter()
             .try_fold(0u64, |n, f| n.checked_add(f.size_bytes));
-        if self.shards.len() != model.shards as usize
-            || total != Some(model.size_bytes)
+        let basename = first.path.rsplit('/').next().unwrap_or_default();
+        let exact = self.shards.len() == model.shards as usize
+            && total == Some(model.size_bytes)
+            && (basename == model.name
+                || (self.build.id == crate::EngineId::Strata
+                    && basename.to_ascii_lowercase().ends_with(".gguf")
+                    && crate::manage::library_display_name(basename) == model.name));
+        if (!exact && !self.matches_native_hub_row(model))
             || first.path != model.library_id
-            || first.path.rsplit('/').next() != Some(&model.name)
             || model
                 .sha256
                 .as_ref()
@@ -664,6 +700,14 @@ impl Definition {
         match &self.0 {
             Wire::Legacy(_) => None,
             Wire::Recorded(record) => Some(&record.identity),
+        }
+    }
+
+    /// The content identity this recorded definition was explicitly approved for.
+    pub fn approved_inputs(&self) -> Option<&str> {
+        match &self.0 {
+            Wire::Legacy(_) => None,
+            Wire::Recorded(record) => Some(&record.approved_inputs),
         }
     }
 
